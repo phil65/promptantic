@@ -9,9 +9,18 @@ becomes a JSON Schema (:meth:`ModelSpec.json_schema`) or a pydantic class
 import datetime as dt
 import json
 from types import GenericAlias
-from typing import Annotated, Any, Literal
+from typing import Annotated, Any, Literal, Self
 
-from pydantic import BaseModel, Field, ValidationInfo, create_model, field_validator
+from pydantic import (
+    BaseModel,
+    Field,
+    TypeAdapter,
+    ValidationError,
+    ValidationInfo,
+    create_model,
+    field_validator,
+    model_validator,
+)
 
 
 type FieldType = Literal[
@@ -57,6 +66,26 @@ class FieldSpec(BaseModel):
     @classmethod
     def _check_fields(cls, value: list[FieldSpec]) -> list[FieldSpec]:
         return _unique_names(value)
+
+    @model_validator(mode="after")
+    def _check_default_fits(self) -> Self:
+        """Reject a default the field's type doesn't accept (list items, object fields).
+
+        Runs after ``items`` and ``fields`` are known; a default that only parses
+        (a JSON list of the wrong items) would otherwise make ``model_class()`` build
+        a model with an invalid default.
+        """
+        if self.default is not None:
+            value = _parse_default(self.type, self.default)
+            try:
+                TypeAdapter(_annotation("Default", self)).validate_python(value)
+            except ValidationError as exc:
+                problems = "; ".join(
+                    f"{'.'.join(map(str, e['loc'])) or 'value'}: {e['msg']}" for e in exc.errors()
+                )
+                msg = f"Default doesn't fit the field's type ({problems})"
+                raise ValueError(msg) from None
+        return self
 
     def json_schema(self) -> dict[str, Any]:
         """The field as a JSON Schema property."""
@@ -125,26 +154,34 @@ def _model_class(
 ) -> type[BaseModel]:
     definitions: dict[str, Any] = {}
     for spec in fields:
-        match spec.type:
-            case "list":
-                annotation: Any = GenericAlias(list, (_TYPES[spec.items],))
-            case "object":
-                annotation = _model_class(
-                    f"{name}{spec.name.title().replace('_', '')}",
-                    spec.fields,
-                    base=BaseModel,
-                    doc=None,
-                )
-            case kind:
-                annotation = _TYPES[kind]
+        annotation = _annotation(name, spec)
         if spec.default is not None:
             default: Any = _parse_default(spec.type, spec.default)
         elif spec.required:
             default = ...
         else:
             annotation, default = annotation | None, None
-        definitions[spec.name] = (annotation, Field(default, description=spec.description))
+        # validate_default: the default is the parsed text (an ISO date string, a dict for
+        # a nested model); validated, instances get a date / a nested model instance
+        field = Field(default, description=spec.description, validate_default=True)
+        definitions[spec.name] = (annotation, field)
     return create_model(name, __base__=base, __doc__=doc, **definitions)
+
+
+def _annotation(model_name: str, spec: FieldSpec) -> Any:
+    """The type of the field ``spec`` (nested objects become classes named after both)."""
+    match spec.type:
+        case "list":
+            return GenericAlias(list, (_TYPES[spec.items],))
+        case "object":
+            return _model_class(
+                f"{model_name}{spec.name.title().replace('_', '')}",
+                spec.fields,
+                base=BaseModel,
+                doc=None,
+            )
+        case kind:
+            return _TYPES[kind]
 
 
 def _object_schema(fields: list[FieldSpec]) -> dict[str, Any]:
@@ -163,6 +200,10 @@ def _unique_names(fields: list[FieldSpec]) -> list[FieldSpec]:
             raise ValueError(msg)
         seen.add(spec.name)
     return fields
+
+
+_TRUE = frozenset({"true", "yes", "y", "on", "1"})
+_FALSE = frozenset({"false", "no", "n", "off", "0"})
 
 
 def _parse_default(kind: str, text: str) -> Any:
@@ -185,7 +226,11 @@ def _parse_default(kind: str, text: str) -> Any:
                 msg = f"Not a number: {text!r}"
                 raise ValueError(msg) from None
         case "boolean":
-            return text.strip().lower() in {"true", "yes", "y", "1"}
+            answer = text.strip().lower()
+            if answer not in _TRUE | _FALSE:
+                msg = f"Not a boolean (true / false, yes / no): {text!r}"
+                raise ValueError(msg)
+            return answer in _TRUE
         case "list" | "object":
             try:
                 value = json.loads(text)
@@ -199,10 +244,11 @@ def _parse_default(kind: str, text: str) -> Any:
             return value
         case "date" | "datetime":
             try:
-                (dt.date if kind == "date" else dt.datetime).fromisoformat(text)
+                value = (dt.date if kind == "date" else dt.datetime).fromisoformat(text)
             except ValueError:
                 msg = f"Not an ISO {kind} (e.g. 2026-11-26): {text!r}"
                 raise ValueError(msg) from None
-            return text
+            # normalized: pydantic would read a compact "20261126" as a Unix timestamp
+            return value.isoformat()
         case _:
             return text

@@ -1,5 +1,5 @@
 import asyncio
-from datetime import date
+from datetime import date, datetime
 from typing import Any
 
 from pydantic import BaseModel, Field, ValidationError
@@ -104,6 +104,7 @@ async def test_model_generator_wraps_fill(monkeypatch: pytest.MonkeyPatch) -> No
         ("object", "[1]"),
         ("date", "yesterday"),
         ("datetime", "noon"),
+        ("boolean", "maybe"),
     ],
 )
 def test_invalid_default_is_a_field_error(kind: str, default: str) -> None:
@@ -117,13 +118,54 @@ def test_valid_defaults_still_accepted() -> None:
         ("integer", "42"),
         ("number", "1.5"),
         ("boolean", "yes"),
-        ("list", "[1, 2]"),
+        ("list", '["a", "b"]'),
         ("object", '{"a": 1}'),
         ("date", "2026-11-26"),
         ("datetime", "2026-11-26T10:00:00"),
         ("string", "anything"),
     ]:
         FieldSpec.model_validate({"name": "n", "type": kind, "default": default})
+
+
+def test_defaults_become_values_of_the_field_type() -> None:
+    spec = ModelSpec(
+        name="M",
+        fields=[
+            FieldSpec(name="day", type="date", default="20261126"),
+            FieldSpec(name="at", type="datetime", default="2026-11-26T10:00:00"),
+            FieldSpec(name="flag", type="boolean", default="no"),
+            FieldSpec(
+                name="point",
+                type="object",
+                default='{"x": 1}',
+                fields=[FieldSpec(name="x", type="integer")],
+            ),
+        ],
+    )
+    instance = spec.model_class()()
+    assert instance.day == date(2026, 11, 26)  # not the text, not a Unix timestamp
+    assert instance.at == datetime(2026, 11, 26, 10)
+    assert instance.flag is False
+    assert isinstance(instance.point, BaseModel)
+    assert instance.point.x == 1
+    assert spec.json_schema()["properties"]["day"]["default"] == "2026-11-26"
+
+
+@pytest.mark.parametrize(
+    "field",
+    [
+        {"name": "n", "type": "list", "items": "integer", "default": '["a"]'},
+        {
+            "name": "o",
+            "type": "object",
+            "default": '{"x": "a"}',
+            "fields": [{"name": "x", "type": "integer"}],
+        },
+    ],
+)
+def test_default_must_fit_list_items_and_object_fields(field: dict[str, Any]) -> None:
+    with pytest.raises(ValidationError, match="Default doesn't fit"):
+        ModelSpec(name="M", fields=[field])
 
 
 def test_field_name_with_leading_underscore_is_rejected() -> None:
