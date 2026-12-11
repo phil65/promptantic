@@ -6,7 +6,7 @@ from textual.widgets import Input, Select, Static, Switch
 
 from promptantic.form import target_for
 from promptantic.textual import FormApp, FormScreen, FormView
-from promptantic.textual.editors import ListEditor, UnionEditor
+from promptantic.textual.editors import ListEditor, MapEditor, UnionEditor
 
 
 class Cat(BaseModel):
@@ -207,3 +207,26 @@ async def test_initial_values_of_a_later_variant_are_kept() -> None:
         app.action_submit()
         await pilot.pause()
     assert app.return_value == Order(customer="Ada", pet=Dog(good=False))
+
+
+class Inventory(BaseModel):
+    stock: dict[str, int] = {}
+    size: tuple[int, int] = (1, 1)
+
+
+async def test_map_and_tuple_editors() -> None:
+    app = FormApp(target_for(Inventory), initial={"stock": {"a": 1, "b": 2}, "size": [3, 4]})
+    async with app.run_test(size=(100, 50)) as pilot:
+        stock = app.query_one(MapEditor)
+        # remove "a", add "c": 5, and an entry left without a key (ignored)
+        await pilot.click(stock.query(".pa-remove").first())
+        await pilot.pause()
+        for _ in range(2):
+            await pilot.click(stock.query_children(".pa-add").first())
+            await pilot.pause()
+        key, value = stock.query(Input)[2:4]
+        key.value, value.value = "c", "5"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == Inventory(stock={"b": 2, "c": 5}, size=(3, 4))
