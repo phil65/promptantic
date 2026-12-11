@@ -4,7 +4,12 @@ The whole value is validated at the end (:mod:`promptantic.form.target`); these
 checks are what a renderer shows next to a field as the user types.
 """
 
+# jsonschema (~20 ms, 30+ modules besides referencing) is only needed when a format is
+# checked: imported on first use on Python 3.15+ (PEP 810), a no-op before
+__lazy_modules__ = frozenset({"jsonschema"})
+
 import datetime as dt
+from functools import cache
 import json
 import math
 import re
@@ -82,7 +87,10 @@ def format_checker(*, lenient: bool) -> FormatChecker:
     return checker
 
 
-_FORMATS = format_checker(lenient=True)
+@cache
+def _formats() -> FormatChecker:
+    """The checker for the checks while typing (built on first use)."""
+    return format_checker(lenient=True)
 
 
 class FieldError(ValueError):
@@ -231,7 +239,7 @@ def _string_errors(node: StringNode, value: Any) -> list[str]:
         errors.append(f"At most {node.max_length} character(s)")
     if node.pattern is not None and re.search(node.pattern, value) is None:
         errors.append(f"Must match {node.pattern}")
-    if node.format is not None and not _FORMATS.conforms(value, node.format):
+    if node.format is not None and not _formats().conforms(value, node.format):
         errors.append(f"Not a valid {node.format}")
     return errors
 

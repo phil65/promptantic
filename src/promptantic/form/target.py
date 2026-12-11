@@ -5,6 +5,10 @@ value: JSON Schemas with :mod:`jsonschema` (Draft 2020-12, formats checked),
 Python types with pydantic, which also turns the value into an instance.
 """
 
+# jsonschema is only needed when a JSON Schema target is created: imported on first use
+# on Python 3.15+ (PEP 810), a no-op before
+__lazy_modules__ = frozenset({"jsonschema"})
+
 from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, overload
