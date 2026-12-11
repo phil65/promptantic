@@ -1,8 +1,9 @@
 # Promptantic
 
-Fill Pydantic models interactively in the terminal. promptantic walks a model's fields and
-shows a type-aware [prompt-toolkit](https://github.com/prompt-toolkit/python-prompt-toolkit)
-prompt for each one, with completion, validation and retry.
+Fill Pydantic models (or any JSON Schema) interactively in the terminal: as a
+[Textual](https://github.com/Textualize/textual) form below the prompt, or with one
+[prompt-toolkit](https://github.com/prompt-toolkit/python-prompt-toolkit) prompt per field.
+Every field is checked as it's typed, the result is validated as a whole.
 
 [![PyPI License](https://img.shields.io/pypi/l/promptantic.svg)](https://pypi.org/project/promptantic/)
 [![Package status](https://img.shields.io/pypi/status/promptantic.svg)](https://pypi.org/project/promptantic/)
@@ -122,7 +123,8 @@ JSON Schema) aren't asked; they keep their default.
 ## Upgrading from 1.x
 
 `ModelGenerator().apopulate(Model)` / `.populate(Model)` still work, as a thin wrapper
-around `fill()` (an instance as argument gives the starting values). The prompt-per-type
+around `fill()` (an instance as argument gives the starting values, secrets included; for
+`fill()` itself build them with `promptantic.generator.initial_values(instance)`). The prompt-per-type
 implementation behind it is gone in 2.0, with its options (`style`, `show_progress`, ...,
 accepted and ignored) and custom type handlers: a field's JSON Schema (`format`, `enum`,
 constraints, `x-` keys) is what shapes its input now.
@@ -137,4 +139,7 @@ This project is licensed under the MIT License - see the LICENSE file for detail
 
 ## Credits
 
-Built with [prompt-toolkit](https://github.com/prompt-toolkit/python-prompt-toolkit) and [Pydantic](https://github.com/pydantic/pydantic).
+Built with [Textual](https://github.com/Textualize/textual),
+[prompt-toolkit](https://github.com/prompt-toolkit/python-prompt-toolkit),
+[Pydantic](https://github.com/pydantic/pydantic) and
+[jsonschema](https://github.com/python-jsonschema/jsonschema).
