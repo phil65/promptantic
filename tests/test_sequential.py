@@ -5,6 +5,7 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic.alias_generators import to_camel
 import pytest
 
 from promptantic import fill
@@ -177,3 +178,21 @@ async def test_initial_extra_keys_are_kept() -> None:
 async def test_initial_extra_keys_dropped_when_not_allowed() -> None:
     result, _ = await run(Address, "\n\n", initial={"street": "s", "bogus": 1})
     assert result == Address(street="s")
+
+
+class Aliased(BaseModel):
+    model_config = ConfigDict(alias_generator=to_camel, populate_by_name=True)
+
+    user_name: str
+    max_items: int = Field(3, alias="limit")
+    home: Address | None = None
+
+
+async def test_editing_an_instance_keeps_aliased_values() -> None:
+    from promptantic.generator import initial_values
+
+    instance = Aliased(user_name="bob", limit=7, home=Address(street="Main"))
+    # the form's properties are the aliases: keep every starting value (Enter), the
+    # optional address is filled in (default yes), street and city kept
+    result, _ = await run(Aliased, "\n\n\n\n\n", initial=initial_values(instance))
+    assert result == instance

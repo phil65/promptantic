@@ -14,9 +14,10 @@ def initial_values(model: BaseModel) -> dict[str, Any]:
 
     ``model_dump(mode="json")`` masks ``SecretStr`` / ``SecretBytes`` as
     ``"**********"``; accepting such a default would replace the real secret. The
-    forms show secret fields masked anyway.
+    forms show secret fields masked anyway. Keys are the aliases, like the form's
+    properties (the model's JSON Schema).
     """
-    return to_jsonable_python(_unmask(model.model_dump()))
+    return to_jsonable_python(_unmask(model.model_dump(by_alias=True)))
 
 
 def _unmask(value: Any) -> Any:
