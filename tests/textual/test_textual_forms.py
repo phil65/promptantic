@@ -115,6 +115,15 @@ async def test_initial_values_and_cancel() -> None:
     assert app.return_value is None
 
 
+async def test_quit_key_cancels() -> None:
+    """Ctrl+Q (Textual's quit) cancels the form instead of returning ``None`` as a result."""
+    app = FormApp(target_for(Order))
+    async with app.run_test() as pilot:
+        await pilot.press("ctrl+q")
+        await pilot.pause()
+    assert app.cancelled
+
+
 async def test_form_screen_in_a_host_app() -> None:
     results: list[Any] = []
 

@@ -249,6 +249,10 @@ class FormApp(App[Any]):
         self.cancelled = True
         self.exit(None)
 
+    async def action_quit(self) -> None:
+        """Textual's quit (Ctrl+Q) cancels the form, like Escape."""
+        self.action_cancel()
+
     def on_form_view_submitted(self, event: FormView.Submitted) -> None:
         self.exit(event.result)
 
