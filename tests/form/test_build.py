@@ -264,3 +264,51 @@ def test_unresolvable_ref() -> None:
     assert isinstance(form, ObjectNode)
     with pytest.raises(SchemaError, match="missing"):
         _ = form.properties
+
+
+def test_union_labels_and_inferred_discriminator() -> None:
+    schema = {
+        "$defs": {
+            "Cat": {"type": "object", "properties": {"kind": {"const": "cat"}}},
+            "Dog": {"type": "object", "properties": {"kind": {"enum": ["dog"]}}},
+            "Fish": {"type": "object", "properties": {"fins": {"type": "integer"}}},
+        },
+        "type": "object",
+        "properties": {
+            # no declared discriminator: "kind" is a const in every variant
+            "pet": {"oneOf": [{"$ref": "#/$defs/Cat"}, {"$ref": "#/$defs/Dog"}]},
+            # OpenAPI mapping: the tag for a $ref; else the $ref's name
+            "other": {
+                "oneOf": [{"$ref": "#/$defs/Fish"}, {"$ref": "#/$defs/Cat"}],
+                "discriminator": {"propertyName": "type", "mapping": {"fish": "#/$defs/Fish"}},
+            },
+            "value": {
+                "anyOf": [{"type": "array", "items": {"type": "integer"}}, {"type": "string"}]
+            },
+        },
+    }
+    form = build_form(schema)
+    assert isinstance(form, ObjectNode)
+    pet = prop(form, "pet").node
+    assert isinstance(pet, UnionNode)
+    assert pet.discriminator == "kind"
+    assert [v.label for v in pet.variants] == ["cat", "dog"]
+    other = prop(form, "other").node
+    assert isinstance(other, UnionNode)
+    assert other.discriminator == "type"
+    assert [v.label for v in other.variants] == ["fish", "Cat"]
+    value = prop(form, "value").node
+    assert isinstance(value, UnionNode)
+    assert [v.label for v in value.variants] == ["list of integer", "string"]
+
+
+def test_type_list_is_a_union_sharing_the_constraints() -> None:
+    node = build_form({"type": ["string", "integer", "null"], "minimum": 1, "maxLength": 3})
+    assert isinstance(node, UnionNode)
+    assert node.nullable
+    string, integer = (v.node for v in node.variants)
+    assert isinstance(string, StringNode)
+    assert string.max_length == 3  # noqa: PLR2004
+    assert isinstance(integer, NumberNode)
+    assert integer.integer
+    assert integer.minimum == 1
