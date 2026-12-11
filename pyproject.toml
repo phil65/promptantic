@@ -34,6 +34,7 @@ classifiers = [
   "Programming Language :: Python :: 3",
   "Programming Language :: Python :: 3 :: Only",
   "Programming Language :: Python :: 3.14",
+  "Programming Language :: Python :: 3.15",
   "Topic :: Software Development",
   "Topic :: Software Development :: Libraries :: Python Modules",
   "Topic :: Software Development :: User Interfaces",
@@ -42,11 +43,12 @@ classifiers = [
   "Typing :: Typed",
 ]
 dependencies = [
-  "jsonschema>=4.23",
-  "prompt-toolkit>=3.0.48",
-  "pydantic",
+  "jsonschema>=4.26.0",
+  "prompt-toolkit>=3.0.53",
+  "pydantic>=2.14.4",
   # Only add below (Copier)
-  "schemez>=2.4.0",
+  "pydantic-core>=2.50.5",  # to_jsonable_python (generator.py)
+  "schemez>=2.8.0",
 ]
 
 [project.urls]
