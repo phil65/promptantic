@@ -1,3 +1,5 @@
+from typing import Annotated, Literal
+
 from pydantic import BaseModel, Field
 import pytest
 
@@ -11,10 +13,12 @@ from promptantic.form import (
     NumberNode,
     ObjectNode,
     StringNode,
+    UnionNode,
     build_form,
     field_errors,
     parse_text,
     target_for,
+    variant_index,
 )
 
 
@@ -142,3 +146,28 @@ def test_schema_target_checks_date_time_and_uri() -> None:
         target.validate({"at": "garbage", "link": "no scheme"})
     assert {issue.path for issue in exc_info.value.issues} == {("at",), ("link",)}
     assert target.validate({"at": "2026-11-26T10:00:00Z", "link": "https://a.de"})
+
+
+def test_variant_index() -> None:
+    class Cat(BaseModel):
+        kind: Literal["cat"] = "cat"
+
+    class Dog(BaseModel):
+        kind: Literal["dog"] = "dog"
+
+    class Holder(BaseModel):
+        a: str | int
+        b: float | None
+        c: Annotated[Cat | Dog, Field(discriminator="kind")]
+        d: list[int] | dict[str, int] | bool
+
+    form = build_form(target_for(Holder).schema)
+    assert isinstance(form, ObjectNode)
+    a, b, c, d = (p.node for p in form.properties)
+    assert isinstance(a, UnionNode)
+    assert isinstance(b, NumberNode)  # "X or None" is a nullable X, not a union
+    assert isinstance(c, UnionNode)
+    assert isinstance(d, UnionNode)
+    assert [variant_index(a, v) for v in ("x", 5, UNSET, 1.5)] == [0, 1, 0, 0]
+    assert [variant_index(c, {"kind": "dog"}), variant_index(c, {})] == [1, 0]
+    assert [variant_index(d, v) for v in ([1], {"k": 1}, True)] == [0, 1, 2]

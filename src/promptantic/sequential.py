@@ -34,6 +34,7 @@ from promptantic.form import (
     field_errors,
     parse_text,
     target_for,
+    variant_index,
 )
 
 
@@ -283,11 +284,7 @@ class _Asker:
         self, node: UnionNode, label: str, initial: Any, *, required: bool, depth: int
     ) -> Any | Unset:
         variants = node.variants
-        default = 0
-        if node.discriminator and isinstance(initial, dict):
-            tags = [variant.label for variant in variants]
-            tag = initial.get(node.discriminator)
-            default = tags.index(tag) if tag in tags else 0
+        default = variant_index(node, initial)
         index = await self._pick(
             label or "Kind",
             [v.label for v in variants],
@@ -296,7 +293,9 @@ class _Asker:
         )
         if index is None:
             return None if node.nullable else UNSET
-        return await self.ask(variants[index].node, label, initial, required=required, depth=depth)
+        # another variant than the starting value's starts empty
+        start = initial if index == default else UNSET
+        return await self.ask(variants[index].node, label, start, required=required, depth=depth)
 
     async def _confirm(self, question: str, *, default: bool = False) -> bool:
         answer = await self._prompt(f"{question}? [{'Y/n' if default else 'y/N'}]")

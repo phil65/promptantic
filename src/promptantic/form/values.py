@@ -17,10 +17,14 @@ from promptantic.form.nodes import (
     UNSET,
     AnyNode,
     ArrayNode,
+    BooleanNode,
     ChoiceNode,
+    NullNode,
     NumberNode,
     ObjectNode,
     StringNode,
+    TupleNode,
+    UnionNode,
 )
 
 
@@ -88,6 +92,52 @@ class FieldError(ValueError):
 def initial_value(node: FormNode) -> Any | Unset:
     """The value a field starts with: its default, else :data:`UNSET`."""
     return node.meta.default
+
+
+def variant_index(node: UnionNode, value: Any) -> int | None:
+    """The variant a starting value belongs to; ``None`` for no variant (``null``).
+
+    By the discriminator's tag, else the first variant whose kind fits the value
+    (``5`` in ``str | int`` is the integer one), else the first variant.
+    """
+    variants = node.variants
+    if not variants or (value is None and node.nullable):
+        return None
+    if value is UNSET:
+        return 0
+    if node.discriminator and isinstance(value, dict):
+        tag = value.get(node.discriminator)
+        for i, variant in enumerate(variants):
+            if variant.label == tag:
+                return i
+    fitting = [i for i, variant in enumerate(variants) if _fits(variant.node, value)]
+    without_errors = [i for i in fitting if not field_errors(variants[i].node, value)]
+    return (without_errors or fitting or [0])[0]
+
+
+def _fits(node: FormNode, value: Any) -> bool:  # noqa: PLR0911
+    """Whether ``value`` is of the node's kind (its constraints aside)."""
+    match node:
+        case StringNode():
+            return isinstance(value, str)
+        case NumberNode(integer=True):
+            return isinstance(value, int) and not isinstance(value, bool)
+        case NumberNode():
+            return isinstance(value, int | float) and not isinstance(value, bool)
+        case BooleanNode():
+            return isinstance(value, bool)
+        case NullNode():
+            return value is None
+        case ChoiceNode():
+            return value in [choice.value for choice in node.choices]
+        case ArrayNode() | TupleNode():
+            return isinstance(value, list)
+        case ObjectNode():
+            return isinstance(value, dict)
+        case UnionNode():
+            return any(_fits(variant.node, value) for variant in node.variants)
+        case _:
+            return True
 
 
 def parse_text(node: StringNode | NumberNode | AnyNode, text: str) -> Any | Unset:

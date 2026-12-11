@@ -31,7 +31,13 @@ from promptantic.form.target import (
     Issue,
     target_for,
 )
-from promptantic.form.values import FieldError, field_errors, initial_value, parse_text
+from promptantic.form.values import (
+    FieldError,
+    field_errors,
+    initial_value,
+    parse_text,
+    variant_index,
+)
 
 
 __all__ = [
@@ -62,4 +68,5 @@ __all__ = [
     "initial_value",
     "parse_text",
     "target_for",
+    "variant_index",
 ]

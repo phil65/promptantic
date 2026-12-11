@@ -196,3 +196,40 @@ async def test_editing_an_instance_keeps_aliased_values() -> None:
     # optional address is filled in (default yes), street and city kept
     result, _ = await run(Aliased, "\n\n\n\n\n", initial=initial_values(instance))
     assert result == instance
+
+
+class Scores(BaseModel):
+    scores: dict[str, int] = {}
+    choice: int | str | None = None
+
+
+async def test_map_keeps_entries_and_adds_new_ones() -> None:
+    # scores.a [1]: keep; add an entry? y; key b; value 2; another? n; choice: none (empty)
+    result, lines = await run(Scores, "\ny\nb\n2\nn\n\n", initial={"scores": {"a": 1}})
+    assert result == Scores(scores={"a": 1, "b": 2})
+    assert "  1) integer" in lines
+
+
+async def test_map_key_must_not_be_empty() -> None:
+    # add an entry? y; empty key is asked again; key k; value 1; another? n; choice 2 (str), "x"
+    result, _ = await run(Scores, "y\n\nk\n1\nn\n2\nx\n")
+    assert result == Scores(scores={"k": 1}, choice="x")
+
+
+class Either(BaseModel):
+    value: str | int = ""
+    maybe: int | str | None = None
+
+
+async def test_union_starts_at_the_variant_of_the_starting_value() -> None:
+    # value 5 is the integer variant (2): Enter keeps the pick and the 5; maybe is None:
+    # Enter leaves it empty instead of picking the first variant
+    result, _ = await run(Either, "\n\n\n", initial={"value": 5, "maybe": None})
+    assert result == Either(value=5, maybe=None)
+    assert type(result.value) is int  # not "5"
+
+
+async def test_union_other_variant_starts_empty() -> None:
+    # value 5, switch to the string variant (1): its prompt has no default, type "x"
+    result, _ = await run(Either, "1\nx\n\n", initial={"value": 5})
+    assert result == Either(value="x")

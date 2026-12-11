@@ -27,6 +27,7 @@ from promptantic.form import (
     UnionNode,
     field_errors,
     parse_text,
+    variant_index,
 )
 
 
@@ -462,6 +463,7 @@ class UnionEditor(Editor):
     def compose(self) -> ComposeResult:
         variants = self.node.variants
         index = self._initial_variant()
+        self._shown: int | None = index if isinstance(index, int) else None
         yield Select(
             [(variant.label, i) for i, variant in enumerate(variants)],
             value=index,
@@ -475,16 +477,9 @@ class UnionEditor(Editor):
         yield self.errors_widget()
 
     def _initial_variant(self) -> int | Any:
-        """The variant the initial value belongs to (by discriminator), else the first."""
-        variants = self.node.variants
-        if self.initial is None and self.node.nullable:
-            return Select.NULL
-        if self.node.discriminator and isinstance(self.initial, dict):
-            tag = self.initial.get(self.node.discriminator)
-            for i, variant in enumerate(variants):
-                if variant.label == tag:
-                    return i
-        return 0 if variants else Select.NULL
+        """The variant the initial value belongs to (:func:`variant_index`)."""
+        index = variant_index(self.node, self.initial)
+        return Select.NULL if index is None else index
 
     def get_value(self) -> Any | Unset:
         holder = self.query_children(".pa-variant").first(Vertical)
@@ -497,6 +492,10 @@ class UnionEditor(Editor):
         if event.select.parent is not self:
             return
         event.stop()
+        index = event.value if isinstance(event.value, int) else None
+        if index == self._shown:  # e.g. the Changed posted on mount: keep the initial values
+            return
+        self._shown = index
         holder = self.query_children(".pa-variant").first(Vertical)
         await holder.remove_children()
         if isinstance(event.value, int):

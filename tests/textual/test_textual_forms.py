@@ -1,16 +1,12 @@
 from typing import Annotated, Any, Literal
 
 from pydantic import BaseModel, Field
-import pytest
 from textual.app import App
 from textual.widgets import Input, Select, Static, Switch
 
 from promptantic.form import target_for
 from promptantic.textual import FormApp, FormScreen, FormView
 from promptantic.textual.editors import ListEditor, UnionEditor
-
-
-pytest.importorskip("textual")
 
 
 class Cat(BaseModel):
@@ -181,3 +177,33 @@ async def test_choices_without_default_start_empty() -> None:
         app.action_submit()
         await pilot.pause()
     assert app.return_value == {"maybe": None}
+
+
+class Either(BaseModel):
+    value: str | int = ""
+    maybe: int | str | None = 0
+
+
+async def test_union_starts_at_the_variant_of_the_initial_value() -> None:
+    app = FormApp(target_for(Either), initial={"value": 5, "maybe": None})
+    async with app.run_test() as pilot:
+        value, maybe = app.query(Select)
+        assert value.value == 1  # the integer variant, not "5" as text
+        assert maybe.value is Select.NULL
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == Either(value=5, maybe=None)
+    assert type(app.return_value.value) is int
+
+
+async def test_initial_values_of_a_later_variant_are_kept() -> None:
+    # the variant Select posts Changed when it mounts with the dog: that must not
+    # replace the dog's editor (and its initial values) with an empty one
+    app = FormApp(
+        target_for(Order), initial={"customer": "Ada", "pet": {"kind": "dog", "good": False}}
+    )
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == Order(customer="Ada", pet=Dog(good=False))
