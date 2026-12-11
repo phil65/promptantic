@@ -113,3 +113,32 @@ def test_missing_required_properties_are_placed_at_the_property() -> None:
         (("a",), "Field required"),
         (("b",), "Field required"),
     ]
+
+
+@pytest.mark.parametrize(
+    ("fmt", "good", "bad"),
+    [
+        ("date-time", ["2026-11-26T10:00:00", "2026-11-26T10:00:00Z", "2026-11-26 10:00"], ["x"]),
+        ("time", ["10:00", "10:00:00", "10:00:00+01:00"], ["noon", "25:00"]),
+        ("uri", ["https://example.org/a?b=1", "mailto:a@b.de"], ["example.org", "http://a b"]),
+    ],
+)
+def test_format_checks_dont_depend_on_jsonschema_extras(
+    fmt: str, good: list[str], bad: list[str]
+) -> None:
+    # without jsonschema's format extras any text passed as date-time / uri; with them
+    # a date-time without UTC offset (what pydantic accepts) was rejected while typing
+    node = StringNode(meta=Meta(), format=fmt)
+    assert [field_errors(node, value) for value in good] == [[]] * len(good)
+    assert [field_errors(node, value) for value in bad] == [[f"Not a valid {fmt}"]] * len(bad)
+
+
+def test_schema_target_checks_date_time_and_uri() -> None:
+    target = target_for({
+        "type": "object",
+        "properties": {"at": {"format": "date-time"}, "link": {"format": "uri"}},
+    })
+    with pytest.raises(FormValidationError) as exc_info:
+        target.validate({"at": "garbage", "link": "no scheme"})
+    assert {issue.path for issue in exc_info.value.issues} == {("at",), ("link",)}
+    assert target.validate({"at": "2026-11-26T10:00:00Z", "link": "https://a.de"})

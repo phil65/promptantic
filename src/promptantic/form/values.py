@@ -4,10 +4,12 @@ The whole value is validated at the end (:mod:`promptantic.form.target`); these
 checks are what a renderer shows next to a field as the user types.
 """
 
+import datetime as dt
 import json
 import math
 import re
 from typing import TYPE_CHECKING, Any
+from urllib.parse import urlsplit
 
 from jsonschema import FormatChecker
 
@@ -26,7 +28,57 @@ if TYPE_CHECKING:
     from promptantic.form.nodes import FormNode, Unset
 
 
-_FORMATS = FormatChecker()
+_SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
+
+
+def _is_datetime(value: object) -> bool:
+    if isinstance(value, str):
+        dt.datetime.fromisoformat(value)  # raises ValueError
+    return True
+
+
+def _is_time(value: object) -> bool:
+    if isinstance(value, str):
+        dt.time.fromisoformat(value)  # raises ValueError
+    return True
+
+
+def _is_uri(value: object) -> bool:
+    if not isinstance(value, str):
+        return True
+    scheme = urlsplit(value).scheme  # raises ValueError (e.g. a bad IPv6 host)
+    return _SCHEME.fullmatch(scheme) is not None and not any(c.isspace() for c in value)
+
+
+_LENIENT: dict[str, Any] = {
+    "date-time": (_is_datetime, ValueError),
+    "time": (_is_time, ValueError),
+    "uri": (_is_uri, ValueError),
+}
+
+
+def format_checker(*, lenient: bool) -> FormatChecker:
+    """The format checks of jsonschema, plus ``date-time``, ``time`` and ``uri`` checks.
+
+    jsonschema checks ``date-time`` and ``uri`` only when its optional format extras
+    are installed, so without them any text passed. With them, ``date-time`` and
+    ``time`` need a UTC offset, which pydantic doesn't (nor does jsonschema's ``time``
+    without them accept ``10:00``).
+
+    Args:
+        lenient: Use the lenient checks (ISO 8601 as Python parses it, a URI with a
+            scheme) even where jsonschema has its own: for the checks while typing,
+            which must not reject what the final validation accepts. Otherwise they
+            only fill in where jsonschema has no check.
+    """
+    checker = FormatChecker()
+    for name, (check, raises) in _LENIENT.items():
+        if lenient or name not in checker.checkers:
+            checker.checks(name, raises=raises)(check)
+    return checker
+
+
+_FORMATS = format_checker(lenient=True)
 
 
 class FieldError(ValueError):

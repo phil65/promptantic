@@ -9,8 +9,10 @@ from collections.abc import Mapping
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, overload
 
-from jsonschema import Draft202012Validator, FormatChecker
+from jsonschema import Draft202012Validator
 from pydantic import TypeAdapter, ValidationError
+
+from promptantic.form.values import format_checker
 
 
 if TYPE_CHECKING:
@@ -76,7 +78,7 @@ def target_for(target: type[Any] | Mapping[str, Any]) -> FormTarget[Any]:
 
 
 def _schema_target(schema: Mapping[str, Any]) -> FormTarget[Any]:
-    validator = Draft202012Validator(schema, format_checker=FormatChecker())
+    validator = Draft202012Validator(schema, format_checker=format_checker(lenient=False))
 
     def validate(value: Any) -> Any:
         errors = sorted(validator.iter_errors(value), key=lambda e: list(e.absolute_path))
