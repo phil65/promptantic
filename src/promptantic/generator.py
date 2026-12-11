@@ -3,10 +3,11 @@
 import asyncio
 from typing import Any, overload
 
-from pydantic import BaseModel, SecretBytes, SecretStr
+from pydantic import BaseModel
 from pydantic_core import to_jsonable_python
 
 from promptantic.api import fill
+from promptantic.form.target import unmask_secrets
 
 
 def initial_values(model: BaseModel) -> dict[str, Any]:
@@ -17,19 +18,7 @@ def initial_values(model: BaseModel) -> dict[str, Any]:
     forms show secret fields masked anyway. Keys are the aliases, like the form's
     properties (the model's JSON Schema).
     """
-    return to_jsonable_python(_unmask(model.model_dump(by_alias=True)))
-
-
-def _unmask(value: Any) -> Any:
-    match value:
-        case SecretStr() | SecretBytes():
-            return value.get_secret_value()
-        case dict():
-            return {k: _unmask(v) for k, v in value.items()}
-        case list() | tuple() | set() | frozenset():
-            return type(value)(_unmask(v) for v in value)
-        case _:
-            return value
+    return to_jsonable_python(unmask_secrets(model.model_dump(by_alias=True)))
 
 
 class ModelGenerator:

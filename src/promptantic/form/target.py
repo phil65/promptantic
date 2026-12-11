@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, overload
 
 from jsonschema import Draft202012Validator
-from pydantic import TypeAdapter, ValidationError
+from pydantic import SecretBytes, SecretStr, TypeAdapter, ValidationError
+from pydantic.json_schema import GenerateJsonSchema
 
 from promptantic.form.values import format_checker
 
@@ -108,6 +109,31 @@ def _issues_of(error: JsonSchemaValidationError) -> list[Issue]:
     return [Issue(path=path, message=error.message)]
 
 
+def unmask_secrets(value: Any) -> Any:
+    """``value`` with ``SecretStr`` / ``SecretBytes`` replaced by their real values."""
+    match value:
+        case SecretStr() | SecretBytes():
+            return value.get_secret_value()
+        case dict():
+            return {k: unmask_secrets(v) for k, v in value.items()}
+        case list() | tuple() | set() | frozenset():
+            return type(value)(unmask_secrets(v) for v in value)
+        case _:
+            return value
+
+
+class _UnmaskedDefaults(GenerateJsonSchema):
+    """JSON Schema with the real defaults of secret fields.
+
+    pydantic writes a ``SecretStr`` default as ``"**********"``; a form taking that as
+    the starting value would replace the declared default with the mask. The forms show
+    secret fields masked.
+    """
+
+    def encode_default(self, dft: Any) -> Any:
+        return super().encode_default(unmask_secrets(dft))
+
+
 def _type_target(target: type[Any]) -> FormTarget[Any]:
     adapter: TypeAdapter[Any] = TypeAdapter(target)
 
@@ -120,4 +146,5 @@ def _type_target(target: type[Any]) -> FormTarget[Any]:
             ]
             raise FormValidationError(issues) from exc
 
-    return FormTarget(schema=adapter.json_schema(), validate_value=validate)
+    schema = adapter.json_schema(schema_generator=_UnmaskedDefaults)
+    return FormTarget(schema=schema, validate_value=validate)

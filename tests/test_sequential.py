@@ -189,6 +189,20 @@ async def test_secret_default_is_shown_masked() -> None:
     assert not any("real-secret" in p for p in prompts)
 
 
+class ApiConfig(BaseModel):
+    token: SecretStr = SecretStr("default-token")
+    keys: list[SecretStr] = [SecretStr("k1")]
+
+
+async def test_secret_field_default_is_kept() -> None:
+    """Accepting a secret's declared default keeps it (pydantic's schema masks it)."""
+    # token: keep the default; keys[0]: keep; add another key? n
+    result, lines = await run(ApiConfig, "\n\nn\n")
+    assert result.token.get_secret_value() == "default-token"
+    assert [k.get_secret_value() for k in result.keys] == ["k1"]
+    assert not any("default-token" in line for line in lines)
+
+
 class Loose(BaseModel):
     model_config = ConfigDict(extra="allow")
 
