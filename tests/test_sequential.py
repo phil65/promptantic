@@ -91,6 +91,31 @@ async def test_fill_picks_sequential_without_a_terminal(monkeypatch) -> None:
     assert calls == ["sequential"]
 
 
+async def test_fill_picks_textual_in_a_terminal(monkeypatch: pytest.MonkeyPatch) -> None:
+    pytest.importorskip("textual")
+    calls: list[tuple[str, Any]] = []
+
+    async def fake(target: Any, **kwargs: Any) -> Any:
+        calls.append(("textual", kwargs))
+        return {"ok": True}
+
+    monkeypatch.setattr("promptantic.textual.fill_inline", fake)
+    monkeypatch.setattr("promptantic.api._textual_usable", lambda: True)
+    assert await fill({"type": "object"}, title="T") == {"ok": True}
+    assert await fill({"type": "object"}, ui="textual", initial={"a": 1}) == {"ok": True}
+    assert calls == [
+        ("textual", {"title": "T", "initial": None}),
+        ("textual", {"title": None, "initial": {"a": 1}}),
+    ]
+
+
+def test_textual_unusable_when_not_installed(monkeypatch: pytest.MonkeyPatch) -> None:
+    from promptantic import api
+
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
+    assert not api._textual_usable()
+
+
 async def test_end_of_input_cancels() -> None:
     from promptantic import FormCancelledError
 
