@@ -76,14 +76,46 @@ prompt per field (`ui="textual"` / `ui="sequential"` to choose). It raises
 
 ### In a Textual app
 
+`FormView` embeds the form in any app. The app decides when to submit or cancel:
+`FormView.submit()` validates and posts `FormView.Submitted` (or shows the problems at their
+fields), `FormView.cancel()` posts `FormView.Cancelled`.
+`FormScreen` is a modal with ctrl+s / escape that dismisses with the result:
+
 ```python
+from pydantic import BaseModel, Field
+from textual.app import App, ComposeResult
+
+from promptantic.form import target_for
 from promptantic.textual import FormScreen, FormView
 
-# A modal that dismisses with the validated result (None when cancelled)
-self.push_screen(FormScreen(Order, initial={"customer": "Ada"}), on_result)
 
-# Or embed the form and handle FormView.Submitted / FormView.Cancelled yourself
-yield FormView(target_for(schema))
+class Order(BaseModel):
+    customer: str = Field(min_length=1, description="Who ordered")
+    quantity: int = Field(default=1, ge=1)
+    express: bool = False
+
+
+class OrderApp(App[Order]):
+    BINDINGS = [("ctrl+s", "submit", "Submit"), ("escape", "cancel", "Cancel")]
+
+    def compose(self) -> ComposeResult:
+        yield FormView(target_for(Order), initial={"customer": "Ada"})
+
+    def action_submit(self) -> None:
+        self.query_one(FormView).submit()
+
+    def action_cancel(self) -> None:
+        self.query_one(FormView).cancel()
+
+    def on_form_view_submitted(self, message: FormView.Submitted) -> None:
+        self.exit(message.result)  # an Order instance
+
+    def on_form_view_cancelled(self, message: FormView.Cancelled) -> None:
+        self.exit()
+
+    def ask_again(self) -> None:
+        # Or as a modal that dismisses with the validated result (None when cancelled)
+        self.push_screen(FormScreen(Order, initial={"customer": "Bob"}), self.exit)
 ```
 
 ### The core
