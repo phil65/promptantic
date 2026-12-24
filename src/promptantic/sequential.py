@@ -214,7 +214,7 @@ class _Asker:
 
         def parse(text: str) -> list[int]:
             picks = [part.strip() for part in text.split(",") if part.strip()]
-            indexes = [int(p) - 1 for p in picks if p.isdigit()]
+            indexes = [int(p) - 1 for p in picks if p.isdecimal()]
             if len(indexes) != len(picks) or any(not 0 <= i < len(values) for i in indexes):
                 raise FieldError(f"Enter numbers 1-{len(values)}")
             return list(dict.fromkeys(indexes))
@@ -339,7 +339,7 @@ def _index_of(node: ChoiceNode, value: Any) -> int | None:
 
 def _parse_pick(text: str, labels: list[str]) -> int | None:
     text = text.strip()
-    if text.isdigit() and 1 <= int(text) <= len(labels):
+    if text.isdecimal() and 1 <= int(text) <= len(labels):
         return int(text) - 1
     lowered = [label.lower() for label in labels]
     return lowered.index(text.lower()) if text.lower() in lowered else None

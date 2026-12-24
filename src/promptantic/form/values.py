@@ -42,6 +42,8 @@ _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
 
 def _is_datetime(value: object) -> bool:
     if isinstance(value, str):
+        if value.isdecimal():  # "20261126": pydantic would read it as a Unix timestamp
+            return False
         dt.datetime.fromisoformat(value)  # raises ValueError
     return True
 

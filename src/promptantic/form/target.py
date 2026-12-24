@@ -139,7 +139,9 @@ def _type_target(target: type[Any]) -> FormTarget[Any]:
 
     def validate(value: Any) -> Any:
         try:
-            return adapter.validate_python(value)
+            # the form's value is JSON-like (dates as text, tuples as lists), which models
+            # with strict=True only accept in lax mode
+            return adapter.validate_python(value, strict=False)
         except ValidationError as exc:
             issues = [
                 Issue(path=tuple(error["loc"]), message=error["msg"]) for error in exc.errors()

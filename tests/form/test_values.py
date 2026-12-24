@@ -1,6 +1,8 @@
+import datetime as dt
+from enum import Enum
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, ConfigDict, Field
 import pytest
 
 from promptantic.form import (
@@ -42,6 +44,8 @@ def test_parse_text() -> None:
         (StringNode(meta=Meta(), pattern=r"^\d+$"), "12a", [r"Must match ^\d+$"]),
         (StringNode(meta=Meta(), format="email"), "nope", ["Not a valid email"]),
         (StringNode(meta=Meta(), format="email"), "a@b.de", []),
+        # pydantic would take it for a Unix timestamp
+        (StringNode(meta=Meta(), format="date-time"), "20261126", ["Not a valid date-time"]),
         (NumberNode(meta=Meta(), minimum=0, maximum=10), 11, ["At most 10"]),
         (NumberNode(meta=Meta(), exclusive_minimum=0), 0, ["More than 0"]),
         (NumberNode(meta=Meta(), multiple_of=0.1), 0.3, []),
@@ -135,6 +139,30 @@ def test_format_checks_dont_depend_on_jsonschema_extras(
     node = StringNode(meta=Meta(), format=fmt)
     assert [field_errors(node, value) for value in good] == [[]] * len(good)
     assert [field_errors(node, value) for value in bad] == [[f"Not a valid {fmt}"]] * len(bad)
+
+
+class Size(Enum):
+    S = "s"
+
+
+class Strict(BaseModel):
+    model_config = ConfigDict(strict=True)
+
+    day: dt.date
+    size: Size
+    pair: tuple[int, str]
+    tags: set[str]
+    at: Annotated[dt.datetime, Field(strict=True)]
+
+
+def test_strict_model_accepts_the_values_of_the_form() -> None:
+    value = {"day": "2026-11-26", "size": "s", "pair": [1, "a"], "tags": ["x"]}
+    at = dt.datetime(2026, 11, 26, 10, 0)
+    assert target_for(Strict).validate({**value, "at": "2026-11-26T10:00:00"}) == Strict(
+        day=dt.date(2026, 11, 26), size=Size.S, pair=(1, "a"), tags={"x"}, at=at
+    )
+    with pytest.raises(FormValidationError):
+        target_for(Strict).validate({**value, "at": "noon"})
 
 
 def test_schema_target_checks_date_time_and_uri() -> None:
