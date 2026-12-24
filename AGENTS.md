@@ -35,6 +35,8 @@ API stable.
     value belongs to, used by both renderers) and `format_checker()` (jsonschema's format
     checks plus lenient `date-time` / `time` / `uri` checks, which jsonschema only has
     with its optional extras).
+  - `validator.py`: jsonschema's validator with `matches_pattern()` (of `values.py`) for
+    its patterns, as `re` can't compile all of them.
 - `src/promptantic/sequential.py`: `fill_sequential()`: walks the tree with one
   prompt-toolkit prompt per field (`_Asker`); lists/maps ask "Add ...?", unions and choices
   are numbered lists. After the last field the whole value is validated; on issues they

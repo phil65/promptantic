@@ -8,7 +8,6 @@ checks are what a renderer shows next to a field as the user types.
 # checked: imported on first use on Python 3.15+ (PEP 810), a no-op before
 __lazy_modules__ = frozenset({"jsonschema"})
 
-import contextlib
 import datetime as dt
 from functools import cache
 import json
@@ -18,6 +17,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from jsonschema import FormatChecker
+from pydantic_core import SchemaError, SchemaValidator, core_schema
 
 from promptantic.form.nodes import (
     UNSET,
@@ -35,6 +35,8 @@ from promptantic.form.nodes import (
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from promptantic.form.nodes import FormNode, Unset
 
 
@@ -97,6 +99,32 @@ def format_checker(*, lenient: bool) -> FormatChecker:
 def _formats() -> FormatChecker:
     """The checker for the checks while typing (built on first use)."""
     return format_checker(lenient=True)
+
+
+@cache
+def _pattern_check(pattern: str) -> Callable[[str], object] | None:
+    try:
+        validator = SchemaValidator(core_schema.str_schema(pattern=pattern))
+    except SchemaError:
+        pass
+    else:
+        return validator.isinstance_python
+    try:
+        return re.compile(pattern).search
+    except re.PatternError, OverflowError, RecursionError:
+        return None
+
+
+def matches_pattern(pattern: str, value: str) -> bool | None:
+    r"""Whether ``value`` matches a schema's ``pattern`` (anywhere, like ``re.search``).
+
+    Checked with pydantic's regex engine: it knows ``\p{L}`` and takes linear time for any
+    pattern, while :mod:`re` can take minutes for ``^(a+)+$``. :mod:`re` is used for what
+    that engine doesn't have (look-around, backreferences). ``None`` if neither can compile
+    the pattern (JSON Schema's are ECMA-262): it can't be checked then.
+    """
+    check = _pattern_check(pattern)
+    return None if check is None else bool(check(value))
 
 
 class FieldError(ValueError):
@@ -287,11 +315,8 @@ def _string_errors(node: StringNode, value: Any) -> list[str]:
         errors.append(f"At least {node.min_length} character(s)")
     if node.max_length is not None and len(value) > node.max_length:
         errors.append(f"At most {node.max_length} character(s)")
-    if node.pattern is not None:
-        # pydantic's regex engine knows more than Python's, such as \p{L}: not checked here
-        with contextlib.suppress(re.PatternError):
-            if re.search(node.pattern, value) is None:
-                errors.append(f"Must match {node.pattern}")
+    if node.pattern is not None and matches_pattern(node.pattern, value) is False:
+        errors.append(f"Must match {node.pattern}")
     if node.format is not None and not _formats().conforms(value, node.format):
         errors.append(f"Not a valid {node.format}")
     return errors

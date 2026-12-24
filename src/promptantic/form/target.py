@@ -123,7 +123,10 @@ def _schema_validator() -> type[Validator]:
 
 
 def _schema_target(schema: Mapping[str, Any]) -> FormTarget[Any]:
-    validator = _schema_validator()(schema, format_checker=format_checker(lenient=False))
+    from promptantic.form.validator import with_form_patterns
+
+    validator_class = with_form_patterns(_schema_validator())
+    validator = validator_class(schema, format_checker=format_checker(lenient=False))
 
     def validate(value: Any) -> Any:
         errors = sorted(validator.iter_errors(value), key=lambda e: list(e.absolute_path))
