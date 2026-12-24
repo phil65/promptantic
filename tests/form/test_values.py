@@ -171,3 +171,53 @@ def test_variant_index() -> None:
     assert [variant_index(a, v) for v in ("x", 5, UNSET, 1.5)] == [0, 1, 0, 0]
     assert [variant_index(c, {"kind": "dog"}), variant_index(c, {})] == [1, 0]
     assert [variant_index(d, v) for v in ([1], {"k": 1}, True)] == [0, 1, 2]
+
+
+def test_variant_index_looks_into_the_value() -> None:
+    class A(BaseModel):
+        a: int = 0
+
+    class B(BaseModel):
+        b: int = 0
+        c: str
+
+    class Open(BaseModel, extra="allow"):
+        a: int = 0
+
+    class Holder(BaseModel):
+        models: A | B
+        lists: list[int] | list[str]
+        nested: list[A] | list[B]
+        extra: Open | B
+        tuples: tuple[int] | tuple[int, str] | tuple[int, int]
+        maps: A | dict[str, int] | dict[str, str]
+
+    form = build_form(target_for(Holder).schema)
+    assert isinstance(form, ObjectNode)
+    nodes = {prop.name: prop.node for prop in form.properties}
+
+    def index(name: str, value: object) -> int | None:
+        node = nodes[name]
+        assert isinstance(node, UnionNode)
+        return variant_index(node, value)
+
+    # also a value that isn't complete (no "c") belongs to the model with its keys
+    assert [index("models", v) for v in ({}, {"a": 1}, {"b": 7}, {"b": 7, "c": ""})] == [0, 0, 1, 1]
+    assert [index("lists", v) for v in ([], [1], ["a"])] == [0, 0, 1]
+    assert [index("nested", v) for v in ([{}], [{"b": 1}], [{"a": 1}, {}])] == [0, 1, 0]
+    assert [index("extra", v) for v in ({"b": 1, "c": ""}, {"z": 1})] == [1, 0]
+    assert [index("tuples", v) for v in ([1], [1, "a"], [1, 2])] == [0, 1, 2]
+    assert [index("maps", v) for v in ({"a": 1}, {"k": 1}, {"k": "v"})] == [0, 1, 2]
+
+
+def test_variant_index_of_a_deep_value_in_a_recursive_union() -> None:
+    node = {"type": "object", "properties": {"next": {"$ref": "#"}}}
+    other = {**node, "properties": {**node["properties"], "x": {"type": "integer"}}}
+    form = build_form({"anyOf": [node, other]})
+    assert isinstance(form, UnionNode)
+    value: dict[str, object] = {}
+    for _ in range(50):
+        value = {"next": value}
+    assert variant_index(form, value) == 0  # without comparing all 2^50 combinations
+    assert variant_index(form, {"next": {"x": 1}}) == 0
+    assert variant_index(form, {"x": 1, "next": value}) == 1

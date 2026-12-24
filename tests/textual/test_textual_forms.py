@@ -205,6 +205,19 @@ async def test_union_starts_at_the_variant_of_the_initial_value() -> None:
     assert type(app.return_value.value) is int
 
 
+async def test_default_of_a_later_variant_is_kept() -> None:
+    class Holder(BaseModel):
+        pet: Cat | Address = Address(street="Main")
+        tags: list[int] | list[str] = ["a"]
+
+    app = FormApp(target_for(Holder))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == Holder()
+
+
 async def test_initial_values_of_a_later_variant_are_kept() -> None:
     # the variant Select posts Changed when it mounts with the dog: that must not
     # replace the dog's editor (and its initial values) with an empty one

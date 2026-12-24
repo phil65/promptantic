@@ -105,8 +105,9 @@ def initial_value(node: FormNode) -> Any | Unset:
 def variant_index(node: UnionNode, value: Any) -> int | None:
     """The variant a starting value belongs to; ``None`` for no variant (``null``).
 
-    By the discriminator's tag, else the first variant whose kind fits the value
-    (``5`` in ``str | int`` is the integer one), else the first variant.
+    By the discriminator's tag, else the variant whose kind fits the value (``5`` in
+    ``str | int`` is the integer one) with the fewest mismatches inside, such as keys it
+    doesn't have. The first one if several are equal, or none fits.
     """
     variants = node.variants
     if not variants or (value is None and node.nullable):
@@ -119,8 +120,47 @@ def variant_index(node: UnionNode, value: Any) -> int | None:
             if variant.label == tag:
                 return i
     fitting = [i for i, variant in enumerate(variants) if _fits(variant.node, value)]
-    without_errors = [i for i in fitting if not field_errors(variants[i].node, value)]
-    return (without_errors or fitting or [0])[0]
+    return min(fitting, key=lambda i: _mismatches(variants[i].node, value), default=0)
+
+
+type _Mismatches = tuple[int, int, int, int]
+"""Values of another kind, keys that aren't allowed, broken constraints (or missing keys),
+and keys that are allowed but not declared: from most to least telling."""
+
+
+def _mismatches(node: FormNode, value: Any, *, levels: int = 4) -> _Mismatches:
+    """How far ``value`` is from what ``node`` describes, down to some levels of nesting.
+
+    Limited, as recursive unions would otherwise be compared in all combinations.
+    """
+    if value is None and node.nullable:
+        return (0, 0, 0, 0)
+    if not _fits(node, value):
+        return (1, 0, 0, 0)
+    found: list[_Mismatches] = [(0, 0, len(field_errors(node, value)), 0)]
+    parts: list[tuple[FormNode, Any]] = []
+    match node:
+        case _ if levels == 0:
+            pass
+        case ArrayNode():
+            parts = [(node.items, item) for item in value]
+        case TupleNode():
+            parts = list(zip(node.positions, value, strict=False))
+            found.append((0, 0, abs(len(node.positions) - len(value)), 0))
+        case ObjectNode():
+            declared = {prop.name: prop.node for prop in node.properties}
+            extra = [key for key in value if key not in declared]
+            if node.additional is None:
+                found.append((0, len(extra), 0, 0))
+            else:
+                found.append((0, 0, 0, len(extra)))
+                parts = [(node.additional, value[key]) for key in extra]
+            parts += [(declared[key], value[key]) for key in value if key in declared]
+        case UnionNode():
+            found.append(min(_mismatches(v.node, value, levels=levels - 1) for v in node.variants))
+    found += [_mismatches(part, item, levels=levels - 1) for part, item in parts]
+    kinds, keys, errors, undeclared = map(sum, zip(*found, strict=True))
+    return kinds, keys, errors, undeclared
 
 
 def _fits(node: FormNode, value: Any) -> bool:  # noqa: PLR0911
