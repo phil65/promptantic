@@ -114,5 +114,11 @@ commit, pytest on push (`prek install` sets up all hook types).
   schema's properties (aliases); build them from an instance with
   `promptantic.generator.initial_values()`, not `model_dump(mode="json")` (masks secrets,
   uses field names).
+- Schemas may come from somebody else (e.g. an agent's request in a host app). Text from a
+  schema, values and messages go to widgets as `Content(plain_text(...))` (`_content()` in
+  `editors.py`; a `str` would be parsed as markup) and to the terminal through
+  `plain_text()`; patterns are checked with `matches_pattern()`, not `re`. In containers
+  use `child_editor()`, not `make_editor()`: it leaves nested parts closed or switched off
+  until they're needed, so recursive schemas come to an end.
 - `promptantic.form.target` / `values` list `jsonschema` in `__lazy_modules__` (PEP 810,
   imported on first use on 3.15+): don't use jsonschema names at module level there.

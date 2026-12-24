@@ -60,6 +60,7 @@ Source = "https://github.com/phil65/promptantic"
 
 [project.optional-dependencies]
 textual = [
+  "rich>=14.2.0",  # textual's own text type
   "textual>=8.2.8",
 ]
 

@@ -34,6 +34,7 @@ from promptantic.form import (
     build_form,
     field_errors,
     parse_text,
+    plain_text,
     target_for,
     variant_index,
 )
@@ -62,10 +63,14 @@ async def fill_sequential(
 ) -> Any:
     """Ask for every field in turn and return the validated result."""
     form_target = target if isinstance(target, FormTarget) else target_for(target)
-    asker = _Asker(session or PromptSession(), echo)
+
+    def say(text: str) -> None:
+        echo(plain_text(text))
+
+    asker = _Asker(session or PromptSession(), say)
     root = build_form(form_target.schema)
     if heading := title or form_target.title:
-        echo(heading)
+        say(heading)
     value: Any = dict(initial) if initial is not None else UNSET
     while True:
         asker.rounds += 1
@@ -76,10 +81,10 @@ async def fill_sequential(
         try:
             return form_target.validate({} if value is UNSET else value)
         except FormValidationError as exc:
-            echo("Please fix:")
+            say("Please fix:")
             for issue in exc.issues:
                 where = ".".join(map(str, issue.path)) or "value"
-                echo(f"  {where}: {issue.message}")
+                say(f"  {where}: {issue.message}")
 
 
 class _Asker:
@@ -119,7 +124,7 @@ class _Asker:
             case ObjectNode() if node.is_map:
                 return await self._map(node, label, initial, depth)
             case ObjectNode():
-                return await self._object(node, label, initial, depth)
+                return await self._object(node, label, initial, required=required, depth=depth)
             case UnionNode():
                 return await self._union(node, label, initial, required=required, depth=depth)
 
@@ -284,11 +289,15 @@ class _Asker:
             )
         return None if not result and _null_when_empty(node, initial) else result
 
-    async def _object(self, node: ObjectNode, label: str, initial: Any, depth: int) -> Any:
-        if node.nullable and not await self._confirm(
+    async def _object(
+        self, node: ObjectNode, label: str, initial: Any, *, required: bool, depth: int
+    ) -> Any | Unset:
+        # an optional object is asked for first: it may contain itself without end
+        optional = node.nullable or (not required and initial is UNSET)
+        if optional and not await self._confirm(
             f"Fill in {label or 'this'}", default=isinstance(initial, dict)
         ):
-            return None
+            return None if node.nullable else UNSET
         if label:
             self.echo(f"{label}:")
         values = initial if isinstance(initial, dict) else {}

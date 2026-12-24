@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Any, ClassVar
 from textual.app import App
 from textual.binding import Binding
 from textual.containers import Horizontal, Vertical, VerticalScroll
+from textual.content import Content
 from textual.message import Message
 from textual.screen import ModalScreen
 from textual.widget import Widget
@@ -24,6 +25,7 @@ from promptantic.form import (
     FormCancelledError,
     FormValidationError,
     build_form,
+    plain_text,
     target_for,
 )
 from promptantic.textual.editors import OTHER_VARIANT, Editor, make_editor
@@ -157,7 +159,7 @@ class FormView(Widget):
 
     def _summary(self, messages: list[str]) -> None:
         summary = self.query_one("#pa-summary", Static)
-        summary.update("\n".join(messages))
+        summary.update(Content(plain_text("\n".join(messages))))
         summary.set_class(not messages, "-empty")
 
 
@@ -183,7 +185,7 @@ class FormPanel(Vertical):
 
     def compose(self) -> ComposeResult:
         if self.title_text:
-            yield Label(self.title_text, id="pa-title")
+            yield Label(Content(plain_text(self.title_text)), id="pa-title")
         yield self.form
         with Horizontal(id="pa-buttons"):
             yield Button("Submit", variant="primary", id="pa-submit")

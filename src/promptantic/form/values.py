@@ -101,6 +101,20 @@ def _formats() -> FormatChecker:
     return format_checker(lenient=True)
 
 
+_CONTROL_CHARACTERS = {
+    code: "\ufffd" for code in (*range(0x20), *range(0x7F, 0xA0)) if chr(code) not in "\t\n"
+}
+
+
+def plain_text(value: object) -> str:
+    """Schema text, a value or a message as text that's safe to show in a terminal.
+
+    Control characters become U+FFFD: neither Textual nor ``print`` filters them, and the
+    terminal would act on an escape sequence in a description instead of showing it.
+    """
+    return str(value).replace("\r\n", "\n").translate(_CONTROL_CHARACTERS)
+
+
 @cache
 def _pattern_check(pattern: str) -> Callable[[str], object] | None:
     try:

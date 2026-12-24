@@ -4,6 +4,7 @@ from promptantic.form import (
     FormValidationError,
     build_form,
     field_errors,
+    plain_text,
     target_for,
 )
 
@@ -57,3 +58,11 @@ def test_pattern_properties() -> None:
         target.validate({"É": "2", "x" * 40 + "y": 3})
     assert {issue.path for issue in exc.value.issues} == {(), ("É",)}
     assert "unexpected" in str(exc.value)
+
+
+def test_plain_text_has_no_control_characters() -> None:
+    assert plain_text("a\r\nb\tc") == "a\nb\tc"
+    assert (
+        plain_text("\x1b]52;c;QQ==\x07 \x9b31m\x7f\r")
+        == "\ufffd]52;c;QQ==\ufffd \ufffd31m\ufffd\ufffd"
+    )
