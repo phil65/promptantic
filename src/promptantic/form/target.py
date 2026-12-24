@@ -17,6 +17,8 @@ from jsonschema import Draft202012Validator
 from pydantic import SecretBytes, SecretStr, TypeAdapter, ValidationError
 from pydantic.json_schema import GenerateJsonSchema
 
+from promptantic.form.build import build_form
+from promptantic.form.nodes import ArrayNode, ObjectNode, StringNode, TupleNode, UnionNode
 from promptantic.form.values import format_checker
 
 
@@ -24,6 +26,8 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
+
+    from promptantic.form.nodes import FormNode
 
 
 type Path = tuple[str | int, ...]
@@ -88,7 +92,9 @@ def _schema_target(schema: Mapping[str, Any]) -> FormTarget[Any]:
     def validate(value: Any) -> Any:
         errors = sorted(validator.iter_errors(value), key=lambda e: list(e.absolute_path))
         # one "required" error per missing property, each naming them all: keep each once
-        issues = list(dict.fromkeys(issue for error in errors for issue in _issues_of(error)))
+        issues = list(
+            dict.fromkeys(issue for error in errors for issue in _issues_of(error, schema))
+        )
         if issues:
             raise FormValidationError(issues)
         return value
@@ -96,7 +102,7 @@ def _schema_target(schema: Mapping[str, Any]) -> FormTarget[Any]:
     return FormTarget(schema=schema, validate_value=validate)
 
 
-def _issues_of(error: JsonSchemaValidationError) -> list[Issue]:
+def _issues_of(error: JsonSchemaValidationError, schema: Mapping[str, Any]) -> list[Issue]:
     """Issues for a jsonschema error; a missing required property is placed at the property.
 
     jsonschema reports it at the object ("'name' is a required property"), so a form
@@ -106,7 +112,40 @@ def _issues_of(error: JsonSchemaValidationError) -> list[Issue]:
     if error.validator == "required" and isinstance(error.instance, dict):
         missing = [name for name in error.validator_value if name not in error.instance]
         return [Issue(path=(*path, name), message="Field required") for name in missing]
-    return [Issue(path=path, message=error.message)]
+    # jsonschema quotes the value: not a secret, nor an object or list that may contain one
+    hidden = isinstance(error.instance, dict | list) or _is_secret(build_form(schema), path)
+    return [Issue(path=path, message=_without_value(error) if hidden else error.message)]
+
+
+def _is_secret(node: FormNode, path: Path) -> bool:
+    """Whether the value at ``path`` belongs to a secret field."""
+    if node.meta.write_only or (isinstance(node, StringNode) and node.secret):
+        return True
+    if isinstance(node, UnionNode):
+        return any(_is_secret(variant.node, path) for variant in node.variants)
+    if not path:
+        return False
+    parts: list[FormNode] = []
+    match node, path[0]:
+        case ArrayNode(), _:
+            parts = [node.items]
+        case TupleNode(), int(index):
+            parts = list(node.positions[index : index + 1])
+        case ObjectNode(), name:
+            parts = [prop.node for prop in node.properties if prop.name == name]
+            if not parts and node.additional is not None:
+                parts = [node.additional]
+    return any(_is_secret(part, path[1:]) for part in parts)
+
+
+def _without_value(error: JsonSchemaValidationError) -> str:
+    value = repr(error.instance)
+    if error.message.startswith(value):  # "'abc' is too short"
+        return f"The value{error.message.removeprefix(value)}"
+    if error.validator in ("items", "unevaluatedItems"):  # the messages quote these items
+        return "Items that aren't allowed"
+    # the others name keys or limits only, except for the schema ``false``
+    return error.message if error.validator else "No value is allowed"
 
 
 def unmask_secrets(value: Any) -> Any:
