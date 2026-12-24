@@ -104,6 +104,10 @@ class _Asker:
             case ArrayNode():
                 return await self._array(node, label, initial, depth)
             case TupleNode():
+                if node.nullable and not await self._confirm(
+                    f"Fill in {label or 'this'}", default=isinstance(initial, list | tuple)
+                ):
+                    return None
                 return [
                     await self.ask(p, f"{label}[{i}]", _at(initial, i), required=True, depth=depth)
                     for i, p in enumerate(node.positions)
@@ -202,7 +206,7 @@ class _Asker:
         )
         return _parse_pick(text, labels)
 
-    async def _multi_choice(self, node: ArrayNode, label: str, initial: Any) -> list[Any]:
+    async def _multi_choice(self, node: ArrayNode, label: str, initial: Any) -> list[Any] | None:
         items = node.items
         assert isinstance(items, ChoiceNode)  # multi_choice
         self.echo(f"{label} (numbers, comma-separated):")
@@ -220,9 +224,12 @@ class _Asker:
             return list(dict.fromkeys(indexes))
 
         text = await self._prompt("Choices", default=default, validator=parse)
-        return [values[i] for i in parse(text)]
+        picked = [values[i] for i in parse(text)]
+        return None if not picked and _null_when_empty(node, initial) else picked
 
-    async def _array(self, node: ArrayNode, label: str, initial: Any, depth: int) -> list[Any]:
+    async def _array(
+        self, node: ArrayNode, label: str, initial: Any, depth: int
+    ) -> list[Any] | None:
         items: list[Any] = []
         for i, value in enumerate(initial if isinstance(initial, list) else []):
             item = await self.ask(
@@ -236,9 +243,11 @@ class _Asker:
                 node.items, f"{label}[{len(items)}]", UNSET, required=True, depth=depth + 1
             )
             items.append(None if item is UNSET else item)
-        return items
+        return None if not items and _null_when_empty(node, initial) else items
 
-    async def _map(self, node: ObjectNode, label: str, initial: Any, depth: int) -> dict[str, Any]:
+    async def _map(
+        self, node: ObjectNode, label: str, initial: Any, depth: int
+    ) -> dict[str, Any] | None:
         value_node = node.additional
         assert value_node is not None  # is_map
         result: dict[str, Any] = {}
@@ -251,7 +260,7 @@ class _Asker:
             result[key] = await self.ask(
                 value_node, f"{label}.{key}", UNSET, required=True, depth=depth + 1
             )
-        return result
+        return None if not result and _null_when_empty(node, initial) else result
 
     async def _object(self, node: ObjectNode, label: str, initial: Any, depth: int) -> Any:
         if node.nullable and not await self._confirm(
@@ -326,6 +335,11 @@ def _non_empty(text: str) -> None:
 
 def _format(node: FormNode, value: Any) -> str:
     return json.dumps(value) if isinstance(node, AnyNode) else str(value)
+
+
+def _null_when_empty(node: FormNode, initial: Any) -> bool:
+    """An empty list or map is still the ``null`` (or missing value) it started as."""
+    return node.nullable and (initial is UNSET or initial is None)
 
 
 def _at(values: Any, index: int) -> Any:

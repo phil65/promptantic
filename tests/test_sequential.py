@@ -255,6 +255,27 @@ async def test_map_key_must_not_be_empty() -> None:
     assert result == Scores(scores={"k": 1}, choice="x")
 
 
+class Nullable(BaseModel):
+    tags: list[str] | None = None
+    scores: dict[str, int] | None = None
+    sizes: set[Literal["s", "m"]] | None = None
+    pair: tuple[int, int] | None = None
+
+
+async def test_nullable_lists_and_maps_stay_none() -> None:
+    # tags: none; scores: none; sizes: none; fill in pair? n
+    result, _ = await run(Nullable, "\n\n\n\n")
+    assert result == Nullable()
+    empty = Nullable(tags=[], scores={}, sizes=set(), pair=(1, 2))
+    result, _ = await run(Nullable, "\n" * 6, initial=empty.model_dump(mode="json"))
+    assert result == empty
+    # a pair can be entered, and be taken away again
+    result, _ = await run(Nullable, "\n\n\ny\n3\n4\n")
+    assert result == Nullable(pair=(3, 4))
+    result, _ = await run(Nullable, "\n\n\nn\n", initial=result.model_dump(mode="json"))
+    assert result == Nullable()
+
+
 class Either(BaseModel):
     value: str | int = ""
     maybe: int | str | None = None
