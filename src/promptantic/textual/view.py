@@ -17,6 +17,7 @@ from textual.screen import ModalScreen
 from textual.widget import Widget
 from textual.widgets import Button, Label, Static
 
+from promptantic.exceptions import PromptanticError
 from promptantic.form import (
     UNSET,
     FieldError,
@@ -238,6 +239,7 @@ class FormApp(App[Any]):
         super().__init__()
         self.panel = FormPanel(target, title=title, initial=initial)
         self.cancelled = False
+        self.submitted = False
 
     def compose(self) -> ComposeResult:
         yield self.panel
@@ -254,6 +256,7 @@ class FormApp(App[Any]):
         self.action_cancel()
 
     def on_form_view_submitted(self, event: FormView.Submitted) -> None:
+        self.submitted = True
         self.exit(event.result)
 
     def on_form_view_cancelled(self, _event: FormView.Cancelled) -> None:
@@ -276,9 +279,12 @@ async def fill_inline(
 
     Raises:
         FormCancelledError: The user cancelled.
+        PromptanticError: The form ended with an error (Textual printed its traceback).
     """
     app = FormApp(_as_target(target), title=title, initial=initial)
     result = await app.run_async(inline=True)
     if app.cancelled:
         raise FormCancelledError
+    if not app.submitted:  # run_async() returns None then
+        raise PromptanticError("The form ended without a result")
     return result

@@ -1,12 +1,19 @@
-from typing import Annotated, Any, Literal
+from functools import partialmethod
+from typing import TYPE_CHECKING, Annotated, Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
+import pytest
 from textual.app import App
 from textual.widgets import Input, Select, Static, Switch
 
+from promptantic import PromptanticError
 from promptantic.form import target_for
-from promptantic.textual import FormApp, FormScreen, FormView
+from promptantic.textual import FormApp, FormScreen, FormView, fill_inline
 from promptantic.textual.editors import ListEditor, MapEditor, UnionEditor
+
+
+if TYPE_CHECKING:
+    from textual.pilot import Pilot
 
 
 class Cat(BaseModel):
@@ -122,6 +129,26 @@ async def test_quit_key_cancels() -> None:
         await pilot.press("ctrl+q")
         await pilot.pause()
     assert app.cancelled
+
+
+async def test_fill_inline_raises_when_the_form_crashes(monkeypatch: pytest.MonkeyPatch) -> None:
+    class Broken(BaseModel):
+        name: str = "x"
+
+        @field_validator("name")
+        @classmethod
+        def _fail(cls, value: str) -> str:
+            raise RuntimeError(value)
+
+    async def submit(pilot: Pilot[Any]) -> None:
+        await pilot.press("ctrl+s")
+
+    monkeypatch.setattr(
+        FormApp, "run_async", partialmethod(FormApp.run_async, headless=True, auto_pilot=submit)
+    )
+    with pytest.raises(PromptanticError):
+        await fill_inline(Broken)
+    assert await fill_inline(Order, initial={"customer": "Ada"}) == Order(customer="Ada")
 
 
 async def test_form_screen_in_a_host_app() -> None:
