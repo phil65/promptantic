@@ -10,11 +10,21 @@ Python types with pydantic, which also turns the value into an instance.
 __lazy_modules__ = frozenset({"jsonschema"})
 
 from collections.abc import Mapping
+import dataclasses
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, overload
 
 from jsonschema import Draft202012Validator
-from pydantic import SecretBytes, SecretStr, TypeAdapter, ValidationError
+from pydantic import (
+    AliasChoices,
+    AliasPath,
+    BaseModel,
+    RootModel,
+    SecretBytes,
+    SecretStr,
+    TypeAdapter,
+    ValidationError,
+)
 from pydantic.json_schema import GenerateJsonSchema
 
 from promptantic.form.values import format_checker
@@ -24,6 +34,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
+    from pydantic.fields import FieldInfo
 
 
 type Path = tuple[str | int, ...]
@@ -109,17 +120,65 @@ def _issues_of(error: JsonSchemaValidationError) -> list[Issue]:
     return [Issue(path=path, message=error.message)]
 
 
-def unmask_secrets(value: Any) -> Any:
-    """``value`` with ``SecretStr`` / ``SecretBytes`` replaced by their real values."""
+def unmask_secrets(value: Any) -> Any:  # noqa: PLR0911
+    """``value`` as form input, with ``SecretStr`` / ``SecretBytes`` as their real values.
+
+    Models and dataclasses become dicts, keyed like the properties of their JSON Schema.
+    What has neither inside is returned unchanged.
+    """
     match value:
         case SecretStr() | SecretBytes():
             return value.get_secret_value()
+        case RootModel():
+            return unmask_secrets(value.root)
+        case BaseModel():
+            return _model_input(value)
         case dict():
-            return {k: unmask_secrets(v) for k, v in value.items()}
+            entries = {k: unmask_secrets(v) for k, v in value.items()}
+            return value if all(entries[k] is v for k, v in value.items()) else entries
         case list() | tuple() | set() | frozenset():
-            return type(value)(unmask_secrets(v) for v in value)
+            items = [unmask_secrets(v) for v in value]
+            return value if all(a is b for a, b in zip(items, value, strict=True)) else items
+        case _ if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            infos: Mapping[str, FieldInfo] = getattr(value, "__pydantic_fields__", {})
+            return {
+                _input_name(field.name, infos.get(field.name)): unmask_secrets(
+                    getattr(value, field.name)
+                )
+                for field in dataclasses.fields(value)
+                if field.init
+            }
         case _:
             return value
+
+
+def _model_input(model: BaseModel) -> dict[str, Any]:
+    """The model's values as its validation takes them (``model_dump()`` is for output).
+
+    Also has the fields excluded from output, and the extra ones.
+    """
+    dumped = model.model_dump(warnings=False)
+    by_alias = model.model_config.get("validate_by_alias", True)
+    result: dict[str, Any] = {}
+    for name, info in type(model).model_fields.items():
+        value = getattr(model, name)
+        converted = unmask_secrets(value)
+        if converted is value and isinstance(dumped, dict):
+            converted = dumped.get(name, value)  # a type may need the field's own serializer
+        result[_input_name(name, info) if by_alias else name] = converted
+    return result | unmask_secrets(model.model_extra or {})
+
+
+def _input_name(name: str, info: FieldInfo | None) -> str:
+    """The property of a field in the JSON Schema (validation aliases, as pydantic picks one)."""
+    alias = None if info is None else info.validation_alias
+    for choice in alias.choices if isinstance(alias, AliasChoices) else [alias]:
+        match choice:
+            case str():
+                return choice
+            case AliasPath(path=[str(key)]):
+                return key
+    return name
 
 
 class _UnmaskedDefaults(GenerateJsonSchema):
