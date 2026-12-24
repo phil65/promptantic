@@ -1,6 +1,7 @@
 import asyncio
 from datetime import date, datetime
 from typing import Any
+import warnings
 
 from pydantic import BaseModel, Field, ValidationError
 import pytest
@@ -171,6 +172,22 @@ def test_default_must_fit_list_items_and_object_fields(field: dict[str, Any]) ->
 def test_field_name_with_leading_underscore_is_rejected() -> None:
     with pytest.raises(ValidationError):
         FieldSpec(name="_private")
+
+
+def test_field_names_reserved_by_pydantic_are_rejected() -> None:
+    names = [name for name in dir(BaseModel) if not name.startswith("_")]
+    rejected = []
+    for name in names:
+        try:
+            spec = ModelSpec(name="M", fields=[{"name": name}])
+        except ValidationError as exc:
+            assert "reserved by pydantic" in str(exc)  # noqa: PT017
+            rejected.append(name)
+        else:
+            with warnings.catch_warnings(action="ignore"):  # shadowing e.g. BaseModel.copy
+                spec.model_class()
+    assert {"model_config", "model_dump", "model_validate_json"} <= set(rejected)
+    assert "model_fields" not in rejected
 
 
 def test_duplicate_field_names_are_rejected() -> None:

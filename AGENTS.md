@@ -49,7 +49,7 @@ API stable.
 - `src/promptantic/model_spec.py`: `ModelSpec` / `FieldSpec` (a model described as data,
   itself filled with `fill`), `json_schema()` and `model_class()` (`create_model`).
   Validators reject bad defaults (also list items and nested fields that don't fit),
-  field names with a leading underscore and duplicate names during the form, not in
+  field names pydantic doesn't allow and duplicate names during the form, not in
   `model_class()`. Defaults are validated into the field's type (`validate_default`).
 - `src/promptantic/creator.py`: `ModelCreator` (`acreate`, `acreate_instance`): fills a
   `ModelSpec`, builds the class.
