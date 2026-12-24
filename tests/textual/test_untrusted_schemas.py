@@ -2,9 +2,9 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel
+from pydantic import BaseModel, Field
 import pytest
-from textual.widgets import Collapsible, Input, Select, Switch
+from textual.widgets import Collapsible, Input, Select, Static, Switch
 
 from promptantic.form import target_for
 from promptantic.textual import FormApp, editors
@@ -299,3 +299,41 @@ async def test_pattern_re_cannot_compile() -> None:
         app.action_submit()
         await pilot.pause()
     assert app.return_value == {"a": "Z"}
+
+
+async def test_pattern_only_re_can_compile_of_python_type() -> None:
+    class Inner(BaseModel, regex_engine="python-re"):
+        code: str = Field(pattern=r"^(.)\1$")
+
+    class Model(BaseModel):
+        inner: Inner
+
+    app = FormApp(target_for(Model))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.query_one(Input).value = "ab"
+        await pilot.pause()
+        assert r"Must match ^(.)\1$" in shown(app)
+
+
+async def test_labels_and_starting_values_of_other_types() -> None:
+    schema = {
+        "title": ["T"],
+        "type": "object",
+        "properties": {
+            "a": {"type": "string", "title": 1, "description": {"x": 1}, "examples": 1},
+            "b": {"oneOf": [{"const": 1, "title": ["one"]}, {"const": 2, "title": None}]},
+            "c": {"type": "number", "multipleOf": 0.5, "maximum": 10**400, "default": 10**400 + 1},
+            "d": {"type": "object", "required": ["x"], "default": 1},
+            "e": {"items": [{"type": "string"}], "default": "x"},
+        },
+    }
+    app = FormApp(target_for(schema))
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        app.query(Input).first().value = "x"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        assert "{'x': 1}" in shown(app)
+        assert "finite number" in str(app.query_one("#pa-summary", Static).content)

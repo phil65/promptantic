@@ -6,7 +6,10 @@ from typing import Any
 from prompt_toolkit import PromptSession
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
+from pydantic import BaseModel, Field
+import pytest
 
+from promptantic.form import FormValidationError, SchemaError
 from promptantic.sequential import fill_sequential
 
 
@@ -43,3 +46,40 @@ async def test_optional_object_containing_itself_is_asked_for_first() -> None:
     }
     result, _ = await run(schema, "1\ny\n2\nn\n")
     assert result == {"value": 1, "next": {"value": 2}}
+
+
+async def test_pattern_only_re_can_compile_of_python_type() -> None:
+    class Model(BaseModel, regex_engine="python-re"):
+        code: str = Field(pattern=r"^(.)\1$")
+
+    result, lines = await run(Model, "ab\n\b\baa\n")
+    assert "Please fix:" not in lines  # refused at the field already
+    assert result == Model(code="aa")
+
+
+async def test_form_without_fields_that_is_not_valid() -> None:
+    schema = {"properties": {"a": {"const": 1}}, "not": {"required": ["a"]}}
+    with pytest.raises(FormValidationError):
+        await run(schema, "")
+
+
+@pytest.mark.parametrize(
+    "schema",
+    [
+        {"type": "array", "prefixItems": [{"$ref": "#"}]},
+        {"properties": {"next": {"$ref": "#"}}, "required": ["next"]},
+    ],
+)
+async def test_form_without_end(schema: dict[str, Any]) -> None:
+    with pytest.raises(SchemaError):
+        await run(schema, "")
+
+
+async def test_choice_label_of_another_type() -> None:
+    schema = {
+        "properties": {"a": {"oneOf": [{"const": 1, "title": ["one"]}, {"const": 2, "title": 2}]}},
+        "required": ["a"],
+    }
+    result, lines = await run(schema, "['one']\n")
+    assert result == {"a": 1}
+    assert any("['one']" in line for line in lines)

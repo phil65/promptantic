@@ -95,7 +95,9 @@ class FormView(Widget):
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="pa-fields"):
-            yield make_editor(self.root, (), self.initial)
+            editor = make_editor(self.root, (), self.initial)
+            editor.python_patterns = self.target.python_patterns
+            yield editor
         yield Static("", id="pa-summary", classes="-empty")
 
     def on_mount(self) -> None:

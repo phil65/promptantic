@@ -128,9 +128,20 @@ root = build_form(target.schema)  # the form tree: ObjectNode, StringNode, Union
 result = target.validate(value)  # FormValidationError lists every issue with its path
 ```
 
-Nested parts of the tree are built on first access, so recursive schemas work. Generic
-JSON Schema helpers (`$ref` resolution, `allOf` merging, type and constant detection) live in
-[schemez](https://github.com/phil65/schemez) (`schemez.jsonschema_utils`).
+Nested parts of the tree are built on first access, so recursive schemas work.
+
+A JSON Schema may come from somebody else, so its target is careful with it:
+
+- `target_for` raises a `SchemaError` (a `PromptanticError`) for a schema that can't be used:
+  a `$ref` that leads nowhere, `minLength: "x"`, a union that only refers to itself.
+- `$ref`s are followed inside the schema only. Nothing is loaded from elsewhere.
+- A `pattern` with look-around or backreferences (anything pydantic's regex engine can't
+  compile) isn't checked, neither is `unevaluatedProperties` in a schema that also uses
+  `patternProperties`: whoever receives the result has to validate it. For Python types all
+  patterns are checked.
+
+Generic JSON Schema helpers (`$ref` resolution, `allOf` merging, type and constant detection)
+live in [schemez](https://github.com/phil65/schemez) (`schemez.jsonschema_utils`).
 
 ### Designing a model
 

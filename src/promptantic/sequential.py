@@ -28,6 +28,7 @@ from promptantic.form import (
     NullNode,
     NumberNode,
     ObjectNode,
+    SchemaError,
     StringNode,
     TupleNode,
     UnionNode,
@@ -61,13 +62,19 @@ async def fill_sequential(
     session: PromptSession[str] | None = None,
     echo: Callable[[str], None] = print,
 ) -> Any:
-    """Ask for every field in turn and return the validated result."""
+    """Ask for every field in turn and return the validated result.
+
+    Raises:
+        FormCancelledError: The user pressed Ctrl-C or Ctrl-D.
+        FormValidationError: The value isn't valid, and there was nothing to ask for.
+        SchemaError: The schema isn't usable, or only fits values without end.
+    """
     form_target = target if isinstance(target, FormTarget) else target_for(target)
 
     def say(text: str) -> None:
         echo(plain_text(text))
 
-    asker = _Asker(session or PromptSession(), say)
+    asker = _Asker(session or PromptSession(), say, python_patterns=form_target.python_patterns)
     root = build_form(form_target.schema)
     if heading := title or form_target.title:
         say(heading)
@@ -78,9 +85,13 @@ async def fill_sequential(
             value = await asker.ask(root, "", value, required=True, depth=0)
         except EOFError, KeyboardInterrupt:  # Ctrl-D / Ctrl-C
             raise FormCancelledError from None
+        except RecursionError:  # e.g. a required field with the object itself
+            raise SchemaError("The form contains itself, there's no end to it") from None
         try:
             return form_target.validate({} if value is UNSET else value)
         except FormValidationError as exc:
+            if not asker.asked:  # e.g. only constants: another round would be the same
+                raise
             say("Please fix:")
             for issue in exc.issues:
                 where = ".".join(map(str, issue.path)) or "value"
@@ -88,11 +99,15 @@ async def fill_sequential(
 
 
 class _Asker:
-    def __init__(self, session: PromptSession[str], echo: Callable[[str], None]) -> None:
+    def __init__(
+        self, session: PromptSession[str], echo: Callable[[str], None], *, python_patterns: bool
+    ) -> None:
         self.session = session
         self.rounds = 0
         """How often the form was asked: after an error, entries can be removed, too."""
         self.echo = echo
+        self.python_patterns = python_patterns
+        self.asked = False
 
     async def ask(  # noqa: PLR0911
         self, node: FormNode, label: str, initial: Any, *, required: bool, depth: int
@@ -140,6 +155,7 @@ class _Asker:
 
         A secret's default is shown masked.
         """
+        self.asked = True
         masked = " [********]" if secret else f" [{default}]"
         shown = "" if default == "" else masked
 
@@ -176,7 +192,7 @@ class _Asker:
                 if not allow_empty:
                     raise FieldError("A value is required")
                 return
-            if errors := field_errors(node, value):
+            if errors := field_errors(node, value, python_patterns=self.python_patterns):
                 raise FieldError("; ".join(errors))
 
         default = "" if initial in (UNSET, None) else _format(node, initial)

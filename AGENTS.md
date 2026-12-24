@@ -21,7 +21,8 @@ API stable.
   - `target.py`: `FormTarget[T]` (schema + `validate()`); `target_for()` for a JSON Schema
     (jsonschema Draft 2020-12, formats checked, gives a dict) or a Python type (pydantic
     `TypeAdapter`, gives an instance). Validation problems become `Issue`s (path +
-    message) in a `FormValidationError`.
+    message) in a `FormValidationError`. `FormTarget.python_patterns` is set for Python
+    types only (see Pitfalls).
   - `build.py`: `build_form(schema)`: JSON Schema -> node tree (`$ref`s via `referencing`,
     `allOf` merged, `anyOf`/`oneOf` as unions or choices, nullable forms, `prefixItems`,
     `additionalProperties`/`patternProperties`). `readOnly` or `skip_prompt`
@@ -29,14 +30,18 @@ API stable.
   - `nodes.py`: the node types (`StringNode`, `NumberNode`, `BooleanNode`, `ChoiceNode`,
     `ArrayNode`, `TupleNode`, `ObjectNode` with `properties` / `additional` / `is_map`,
     `UnionNode`, `NullNode`, `AnyNode`), `Meta`, and `UNSET` ("no value", unlike `None`).
-    Nested parts are built lazily, so recursive schemas work.
+    Nested parts are built lazily, so recursive schemas work; one that can't be built
+    becomes an `AnyNode`.
   - `values.py`: `parse_text()` (input text -> value), `field_errors()` (one field's
     own constraints, shown while typing), `variant_index()` (the union variant a starting
     value belongs to, used by both renderers) and `format_checker()` (jsonschema's format
     checks plus lenient `date-time` / `time` / `uri` checks, which jsonschema only has
     with its optional extras).
-  - `validator.py`: jsonschema's validator with `matches_pattern()` (of `values.py`) for
-    its patterns, as `re` can't compile all of them.
+  - `check.py`: `check_schema()`: raises `SchemaError` for a JSON Schema with mistakes that
+    would only show while the form is filled (wrong types of keywords, `$ref`s that lead
+    nowhere or in circles).
+  - `validator.py`: `schema_validator()`: jsonschema's validator for a checked schema, with
+    `matches_pattern()` (of `values.py`) for its patterns and without loading `$ref`s.
 - `src/promptantic/sequential.py`: `fill_sequential()`: walks the tree with one
   prompt-toolkit prompt per field (`_Asker`); lists/maps ask "Add ...?", unions and choices
   are numbered lists. After the last field the whole value is validated; on issues they
@@ -117,7 +122,8 @@ commit, pytest on push (`prek install` sets up all hook types).
 - Schemas may come from somebody else (e.g. an agent's request in a host app). Text from a
   schema, values and messages go to widgets as `Content(plain_text(...))` (`_content()` in
   `editors.py`; a `str` would be parsed as markup) and to the terminal through
-  `plain_text()`; patterns are checked with `matches_pattern()`, not `re`. In containers
+  `plain_text()`; patterns are checked with `matches_pattern()`, not `re` (which it only
+  falls back to with `python=True`, for patterns of Python types). In containers
   use `child_editor()`, not `make_editor()`: it leaves nested parts closed or switched off
   until they're needed, so recursive schemas come to an end.
 - `promptantic.form.target` / `values` list `jsonschema` in `__lazy_modules__` (PEP 810,

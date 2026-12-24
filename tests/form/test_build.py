@@ -260,10 +260,13 @@ def test_mcp_elicitation_schema() -> None:
 
 
 def test_unresolvable_ref() -> None:
-    form = build_form({"properties": {"x": {"$ref": "#/$defs/missing"}}})
-    assert isinstance(form, ObjectNode)
     with pytest.raises(SchemaError, match="missing"):
-        _ = form.properties
+        build_form({"$ref": "#/$defs/missing"})
+    # nested parts are built while the form is shown: they can still be entered as JSON
+    form = build_form({"properties": {"x": {"$ref": "#/$defs/missing", "title": "X"}}})
+    assert isinstance(form, ObjectNode)
+    assert isinstance(prop(form, "x").node, AnyNode)
+    assert prop(form, "x").node.meta.title == "X"
 
 
 def test_union_labels_and_inferred_discriminator() -> None:

@@ -124,7 +124,9 @@ class Editor(Widget):
         self.path = path
         self.initial = initial
         self._register = register
-        self._sections = 0  # built so far, counted in the outermost editor
+        # these two count in the outermost editor
+        self.python_patterns = False  # see FormTarget.python_patterns
+        self._sections = 0  # built so far
 
     def on_mount(self) -> None:
         self._register(self.path, self)
@@ -170,7 +172,14 @@ class Editor(Widget):
         except FieldError as exc:
             self.show_errors([str(exc)])
             return
-        self.show_errors([] if value is UNSET else field_errors(self.node, value))
+        python = self._enclosing_editors()[-1].python_patterns
+        self.show_errors(
+            [] if value is UNSET else field_errors(self.node, value, python_patterns=python)
+        )
+
+    def _enclosing_editors(self) -> list[Editor]:
+        """This editor and those it's part of, up to the outermost one."""
+        return [widget for widget in self.ancestors_with_self if isinstance(widget, Editor)]
 
     def child_editor(
         self,
@@ -216,7 +225,7 @@ class Editor(Widget):
         return editor
 
     def _builds_section(self, node: FormNode, *, given: bool) -> bool:
-        editors = [widget for widget in self.ancestors_with_self if isinstance(widget, Editor)]
+        editors = self._enclosing_editors()
         if not given and isinstance(node, ObjectNode):
             names = [prop.name for prop in node.properties]
             for editor in editors:

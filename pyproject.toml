@@ -100,6 +100,9 @@ exclude_lines = [
   'if __name__ == "__main__":',
 ]
 
+[tool.deptry.per_rule_ignores]
+DEP003 = ["referencing"]  # part of jsonschema's API, installed with it
+
 [tool.mknodes]
 allowed-commit-types = [
   "fix",

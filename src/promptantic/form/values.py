@@ -116,28 +116,35 @@ def plain_text(value: object) -> str:
 
 
 @cache
-def _pattern_check(pattern: str) -> Callable[[str], object] | None:
+def _pattern_check(pattern: str, *, python: bool) -> Callable[[str], object] | None:
     try:
         validator = SchemaValidator(core_schema.str_schema(pattern=pattern))
     except SchemaError:
         pass
     else:
         return validator.isinstance_python
+    if not python:
+        return None
     try:
         return re.compile(pattern).search
     except re.PatternError, OverflowError, RecursionError:
         return None
 
 
-def matches_pattern(pattern: str, value: str) -> bool | None:
+def matches_pattern(pattern: str, value: str, *, python: bool = False) -> bool | None:
     r"""Whether ``value`` matches a schema's ``pattern`` (anywhere, like ``re.search``).
 
     Checked with pydantic's regex engine: it knows ``\p{L}`` and takes linear time for any
-    pattern, while :mod:`re` can take minutes for ``^(a+)+$``. :mod:`re` is used for what
-    that engine doesn't have (look-around, backreferences). ``None`` if neither can compile
-    the pattern (JSON Schema's are ECMA-262): it can't be checked then.
+    pattern, while :mod:`re` can take minutes for ``^(a+)+$``. ``None`` if that engine can't
+    compile the pattern (e.g. look-around, backreferences): it isn't checked then.
+
+    Args:
+        pattern: The pattern (JSON Schema's are ECMA-262).
+        value: The text to look at.
+        python: Use :mod:`re` for what the engine doesn't have. Only for patterns that can
+            be trusted to come to an end, i.e. from the user's own code.
     """
-    check = _pattern_check(pattern)
+    check = _pattern_check(pattern, python=python)
     return None if check is None else bool(check(value))
 
 
@@ -275,17 +282,22 @@ def parse_text(node: StringNode | NumberNode | AnyNode, text: str) -> Any | Unse
                 raise FieldError(msg) from None
 
 
-def field_errors(node: FormNode, value: Any) -> list[str]:  # noqa: PLR0911
+def field_errors(node: FormNode, value: Any, *, python_patterns: bool = False) -> list[str]:  # noqa: PLR0911
     """What's wrong with ``value`` for this field alone (empty when it fits).
 
     Covers the field's own constraints (length, pattern, format, bounds, item and
     key counts, allowed choices); the full document is validated at the end.
+
+    Args:
+        node: The field.
+        value: Its value.
+        python_patterns: See :attr:`FormTarget.python_patterns`.
     """
     if value is None:
         return [] if node.nullable or node.kind in ("null", "any") else ["A value is required"]
     match node:
         case StringNode():
-            return _string_errors(node, value)
+            return _string_errors(node, value, python_patterns)
         case NumberNode():
             return _number_errors(node, value)
         case ChoiceNode():
@@ -321,7 +333,7 @@ def field_errors(node: FormNode, value: Any) -> list[str]:  # noqa: PLR0911
             return []
 
 
-def _string_errors(node: StringNode, value: Any) -> list[str]:
+def _string_errors(node: StringNode, value: Any, python_patterns: bool) -> list[str]:
     if not isinstance(value, str):
         return ["Expected text"]
     errors = []
@@ -329,7 +341,9 @@ def _string_errors(node: StringNode, value: Any) -> list[str]:
         errors.append(f"At least {node.min_length} character(s)")
     if node.max_length is not None and len(value) > node.max_length:
         errors.append(f"At most {node.max_length} character(s)")
-    if node.pattern is not None and matches_pattern(node.pattern, value) is False:
+    if node.pattern is not None and (
+        matches_pattern(node.pattern, value, python=python_patterns) is False
+    ):
         errors.append(f"Must match {node.pattern}")
     if node.format is not None and not _formats().conforms(value, node.format):
         errors.append(f"Not a valid {node.format}")
@@ -340,21 +354,31 @@ def _number_errors(node: NumberNode, value: Any) -> list[str]:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return ["Expected a number"]
     errors = []
-    if node.integer and not float(value).is_integer():
+    if node.integer and isinstance(value, float) and not value.is_integer():
         errors.append("Must be a whole number")
     if node.minimum is not None and value < node.minimum:
-        errors.append(f"At least {node.minimum:g}")
+        errors.append(f"At least {_number(node.minimum)}")
     if node.maximum is not None and value > node.maximum:
-        errors.append(f"At most {node.maximum:g}")
+        errors.append(f"At most {_number(node.maximum)}")
     if node.exclusive_minimum is not None and value <= node.exclusive_minimum:
-        errors.append(f"More than {node.exclusive_minimum:g}")
+        errors.append(f"More than {_number(node.exclusive_minimum)}")
     if node.exclusive_maximum is not None and value >= node.exclusive_maximum:
-        errors.append(f"Less than {node.exclusive_maximum:g}")
+        errors.append(f"Less than {_number(node.exclusive_maximum)}")
     if node.multiple_of and not _is_multiple(value, node.multiple_of):
-        errors.append(f"A multiple of {node.multiple_of:g}")
+        errors.append(f"A multiple of {_number(node.multiple_of)}")
     return errors
 
 
+def _number(value: float) -> str:
+    try:
+        return f"{value:g}"
+    except OverflowError:  # an integer too large for a float
+        return str(value)
+
+
 def _is_multiple(value: float, step: float) -> bool:
-    quotient = value / step
-    return math.isclose(quotient, round(quotient), abs_tol=1e-9)
+    try:
+        quotient = value / step
+        return math.isclose(quotient, round(quotient), abs_tol=1e-9)
+    except OverflowError:  # too large for a float: left to the final validation
+        return True
