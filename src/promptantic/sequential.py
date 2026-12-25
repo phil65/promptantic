@@ -12,6 +12,7 @@ import json
 from typing import TYPE_CHECKING, Any
 
 from prompt_toolkit import PromptSession
+from prompt_toolkit.history import DummyHistory
 from prompt_toolkit.validation import ValidationError as PromptValidationError, Validator
 
 from promptantic.form import (
@@ -138,12 +139,20 @@ class _Asker:
             if validator is not None:
                 validator(text or default)
 
-        answer = await self.session.prompt_async(
-            f"{message}{shown}: ",
-            validator=_validator(check),
-            is_password=secret,
-            validate_while_typing=False,
-        )
+        # the history keeps every input, and offers it at the next prompts: not for a secret
+        buffer = self.session.default_buffer
+        history = buffer.history
+        if secret:
+            buffer.history = DummyHistory()
+        try:
+            answer = await self.session.prompt_async(
+                f"{message}{shown}: ",
+                validator=_validator(check),
+                is_password=secret,
+                validate_while_typing=False,
+            )
+        finally:
+            buffer.history = history
         return answer or default
 
     async def _text(
