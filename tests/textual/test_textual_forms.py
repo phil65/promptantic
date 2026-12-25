@@ -1,15 +1,16 @@
+import datetime as dt
 from functools import partialmethod
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
 from pydantic import BaseModel, Field, create_model, field_validator
 import pytest
 from textual.app import App
-from textual.widgets import Input, Select, Static, Switch
+from textual.widgets import Button, Collapsible, Input, Select, Static, Switch
 
 from promptantic import PromptanticError
 from promptantic.form import target_for
 from promptantic.textual import FormApp, FormScreen, FormView, fill_inline
-from promptantic.textual.editors import ListEditor, MapEditor, UnionEditor
+from promptantic.textual.editors import ListEditor, MapEditor, ObjectEditor, TextEditor, UnionEditor
 
 
 if TYPE_CHECKING:
@@ -394,3 +395,136 @@ async def test_only_the_fields_scroll(fields: int, size: tuple[int, int]) -> Non
     async with app.run_test(size=size) as pilot:
         await pilot.pause()
         await check(app, pilot)
+
+
+def _shown_errors(widget: Any) -> list[str]:
+    return [str(e.render()) for e in widget.query(".pa-errors") if not e.has_class("-empty")]
+
+
+async def test_list_items_are_numbered_and_errors_hit_the_right_row() -> None:
+    class Step(BaseModel):
+        cmd: str = Field(min_length=2)
+        args: list[str] = []
+
+    class Plan(BaseModel):
+        steps: list[Step]
+
+    # Starting items get #1, #2, #3 and validation error lands on item 0 only (not item 2)
+    initial = {"steps": [{"cmd": "x"}, {"cmd": "ls"}, {"cmd": "cp"}]}
+    app = FormApp(target_for(Plan), initial=initial)
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        steps = list(app.query(ObjectEditor).filter(".pa-entry"))
+        assert [s.query_one(Collapsible).title for s in steps] == ["#1", "#2", "#3"]
+        assert any("2" in m for m in _shown_errors(steps[0]))
+        assert _shown_errors(steps[1]) == []
+        assert _shown_errors(steps[2]) == []
+
+        # Removing the first item renumbers remaining items and routes errors to the new #2
+        steps[2].query(Input).first().value = "z"
+        await pilot.pause()
+        await pilot.click(app.query(".pa-remove").first(Button))
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        steps = list(app.query(ObjectEditor).filter(".pa-entry"))
+        assert [s.query_one(Collapsible).title for s in steps] == ["#1", "#2"]
+        assert _shown_errors(steps[0]) == []
+        assert any("2" in m for m in _shown_errors(steps[1]))
+
+    # Adding an item after a nested list with rows does not count nested rows
+    app = FormApp(target_for(Plan), initial={"steps": [{"cmd": "ls", "args": ["-l", "-a"]}]})
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        app.query(".pa-add").last(Button).press()
+        await pilot.pause()
+        steps = list(app.query(ObjectEditor).filter(".pa-entry"))
+        assert [s.query_one(Collapsible).title for s in steps] == ["#1", "#2"]
+
+
+async def test_map_errors_follow_renamed_keys() -> None:
+    class Scores(BaseModel):
+        scores: dict[str, Annotated[int, Field(ge=10)]]
+
+    app = FormApp(target_for(Scores), initial={"scores": {"a": 15}})
+    async with app.run_test(size=(100, 50)) as pilot:
+        await pilot.pause()
+        key, val = inputs(app)[:2]
+        key.value = "renamed"
+        val.value = "5"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        entry = app.query_one(MapEditor).query(TextEditor).first()
+        assert any("10" in m for m in _shown_errors(entry))
+
+
+async def test_union_errors_show_at_the_picked_variants_field() -> None:
+    class NamedCat(BaseModel):
+        name: str
+        lives: int
+
+        @field_validator("name")
+        @classmethod
+        def check(cls, name: str) -> str:
+            if name.islower():
+                raise ValueError("Start with a capital letter")
+            return name
+
+    class NamedDog(BaseModel):
+        title: str
+        barks: int
+
+    class Owner(BaseModel):
+        pet: NamedCat | NamedDog
+
+    app = FormApp(target_for(Owner), initial={"pet": {"name": "tom", "lives": 9}})
+    async with app.run_test(size=(100, 50)) as pilot:
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        name_editor = app.query(TextEditor).first()
+        assert any("Start with a capital letter" in m for m in _shown_errors(name_editor))
+        union_own_errors = str(
+            app.query_one(UnionEditor).query_children(".pa-errors").first(Static).render()
+        )
+        assert "Field required" not in union_own_errors
+
+    # Discriminated union: missing required fields show at each field, not collapsed onto union
+    class DiscCat(BaseModel):
+        kind: Literal["cat"] = "cat"
+        name: str
+        lives: int
+
+    class DiscOwner(BaseModel):
+        pet: Annotated[DiscCat | Dog, Field(discriminator="kind")]
+
+    app = FormApp(target_for(DiscOwner))
+    async with app.run_test(size=(100, 50)) as pilot:
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        field_editors = list(app.query(TextEditor))
+        assert all("Field required" in _shown_errors(ed) for ed in field_editors)
+
+
+async def test_submit_keeps_unreadable_fields_marked() -> None:
+    class Trip(BaseModel):
+        start: dt.date
+        end: dt.date
+
+    app = FormApp(target_for(Trip))
+    async with app.run_test(size=(100, 50)) as pilot:
+        await pilot.pause()
+        start, end = inputs(app)
+        start.value = "2026-01-01"
+        end.value = "20260105"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        editors = list(app.query(TextEditor))
+        assert _shown_errors(editors[0]) == []
+        assert _shown_errors(editors[1]) == ["Not a valid date"]
+        assert "Not a valid date" in str(app.query_one("#pa-summary", Static).render())
