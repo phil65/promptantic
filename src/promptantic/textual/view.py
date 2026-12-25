@@ -286,5 +286,6 @@ async def fill_inline(
     if app.cancelled:
         raise FormCancelledError
     if not app.submitted:  # run_async() returns None then
-        raise PromptanticError("The form ended without a result")
+        cause = getattr(app, "_exception", None)  # Textual has no public name for it
+        raise PromptanticError("The form ended without a result") from cause
     return result

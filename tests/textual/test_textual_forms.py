@@ -146,8 +146,9 @@ async def test_fill_inline_raises_when_the_form_crashes(monkeypatch: pytest.Monk
     monkeypatch.setattr(
         FormApp, "run_async", partialmethod(FormApp.run_async, headless=True, auto_pilot=submit)
     )
-    with pytest.raises(PromptanticError):
+    with pytest.raises(PromptanticError) as error:
         await fill_inline(Broken)
+    assert isinstance(error.value.__cause__, RuntimeError)
     assert await fill_inline(Order, initial={"customer": "Ada"}) == Order(customer="Ada")
 
 
