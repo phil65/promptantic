@@ -205,7 +205,7 @@ class _Asker:
                 raise FieldError("; ".join(errors))
 
         default = "" if initial in (UNSET, None) else _format(node, initial)
-        secret = isinstance(node, StringNode) and node.secret
+        secret = node.meta.write_only or (isinstance(node, StringNode) and node.secret)
         app = self.session.app
         clipboard = app.clipboard  # what ctrl+u cuts can be pasted at the next prompts
         if secret:

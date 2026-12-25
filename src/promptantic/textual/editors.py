@@ -324,7 +324,11 @@ class TextEditor(Editor):
         yield Input(
             value=text,
             placeholder=plain_text(_hint(node)),
-            password=self.masked or (isinstance(node, StringNode) and node.secret),
+            password=(
+                self.masked
+                or node.meta.write_only
+                or (isinstance(node, StringNode) and node.secret)
+            ),
             type=input_type,
             highlighter=_ShowControls(),
             compact=True,

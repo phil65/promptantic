@@ -44,6 +44,8 @@ if TYPE_CHECKING:
     from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
     from jsonschema.protocols import Validator
     from pydantic.fields import FieldInfo
+    from pydantic.json_schema import JsonSchemaValue
+    from pydantic_core import core_schema
 
     from promptantic.form.nodes import FormNode
 
@@ -368,6 +370,12 @@ class _UnmaskedDefaults(GenerateJsonSchema):
 
     def encode_default(self, dft: Any) -> Any:
         return super().encode_default(unmask_secrets(dft))
+
+    def json_or_python_schema(self, schema: core_schema.JsonOrPythonSchema) -> JsonSchemaValue:
+        """``pydantic.Secret[...]`` as ``writeOnly``, which pydantic does for ``SecretStr`` only."""
+        result = super().json_or_python_schema(schema)
+        serializer = getattr(schema.get("serialization", {}).get("function"), "__name__", "")
+        return {**result, "writeOnly": True} if serializer == "_serialize_secret" else result
 
 
 def _type_target(target: type[Any]) -> FormTarget[Any]:
