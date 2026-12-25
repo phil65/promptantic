@@ -288,17 +288,24 @@ class ListEditor(Editor):
                 for i, position in enumerate(self.node.positions):
                     value = initial[i] if i < len(initial) else UNSET
                     yield make_editor(position, (*self.path, i), value, self._register)
+                if self.node.rest is not None:
+                    for value in initial[len(self.node.positions) :]:
+                        yield self._row(value)
             else:
                 for value in initial:
                     yield self._row(value)
-        if isinstance(self.node, ArrayNode):
+        if isinstance(self.node, ArrayNode) or (
+            isinstance(self.node, TupleNode) and self.node.rest is not None
+        ):
             yield Button("+ Add", classes="pa-add", compact=True)
         yield self.errors_widget()
 
     def _row(self, value: Any) -> _Row:
-        node = cast("ArrayNode", self.node)
-        index = len(self.query(".pa-rows > _Row")) if self.is_mounted else 0
-        editor = make_editor(node.items, (*self.path, index), value, self._register)
+        item_node = self.node.items if isinstance(self.node, ArrayNode) else self.node.rest
+        assert item_node is not None
+        fixed = len(self.node.positions) if isinstance(self.node, TupleNode) else 0
+        index = fixed + (len(self.query(".pa-rows > _Row")) if self.is_mounted else 0)
+        editor = make_editor(item_node, (*self.path, index), value, self._register)
         if isinstance(editor, ObjectEditor):
             editor.heading = f"#{index + 1}"  # rather than the item schema's (class) name
         editor.add_class("pa-entry")
@@ -307,12 +314,21 @@ class ListEditor(Editor):
     def _editors(self) -> list[Editor]:
         rows = self.query_children(".pa-rows").first(Vertical)
         if isinstance(self.node, TupleNode):
-            return list(rows.query_children(Editor))
+            fixed = list(rows.query_children(Editor))
+            extra = [row.query_children(Editor).first() for row in rows.query_children(_Row)]
+            return fixed + extra
         return [row.query_children(Editor).first() for row in rows.query_children(_Row)]
 
     def get_value(self) -> Any | Unset:
         entered = [editor.get_value() for editor in self._editors()]
         values = [None if value is UNSET else value for value in entered]
+        if (
+            isinstance(self.node, TupleNode)
+            and self.node.rest is None
+            and self.node.allow_extra
+            and isinstance(self.initial, list | tuple)
+        ):
+            values.extend(self.initial[len(self.node.positions) :])
         empty = not values or (
             isinstance(self.node, TupleNode) and values.count(None) == len(values)
         )

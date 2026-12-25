@@ -397,3 +397,32 @@ async def test_the_question_about_an_entry_does_not_show_secrets(kind: Any, ques
         result = await asyncio.wait_for(form, timeout=10)
     assert result.model_dump() == {"names": {}}
     assert f"{question}? [Y/n]: " in questions
+
+
+async def test_prefix_items_with_extra_items() -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "cmd": {
+                "type": "array",
+                "prefixItems": [{"type": "string"}],
+                "items": {"type": "integer"},
+                "minItems": 3,
+            }
+        },
+        "required": ["cmd"],
+    }
+    # Starting value accepted unchanged
+    result, _ = await run(schema, "\n\n\nn\n", initial={"cmd": ["resize", 80, 24]})
+    assert result == {"cmd": ["resize", 80, 24]}
+    # Entering from scratch meets minItems=3 and allows adding one more
+    result, _ = await run(schema, "move\n10\n20\ny\n30\nn\n")
+    assert result == {"cmd": ["move", 10, 20, 30]}
+
+    # Without `items`, extra starting values are kept
+    open_schema = {
+        "type": "object",
+        "properties": {"cmd": {"type": "array", "prefixItems": [{"type": "string"}]}},
+    }
+    result, _ = await run(open_schema, "\n", initial={"cmd": ["resize", 80, 24]})
+    assert result == {"cmd": ["resize", 80, 24]}

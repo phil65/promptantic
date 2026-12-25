@@ -165,10 +165,21 @@ class TupleNode(NodeBase):
 
     kind: Literal["tuple"] = "tuple"
     build_positions: Callable[[], tuple[FormNode, ...]] | None = field(default=None, repr=False)
+    build_rest: Callable[[], FormNode] | None = field(default=None, repr=False)
+    """Schema of items after ``positions`` (``items`` / ``additionalItems``); ``None`` if none."""
+    allow_extra: bool = False
+    """Whether extra items beyond ``positions`` are allowed."""
+    min_items: int | None = None
+    max_items: int | None = None
 
     @cached_property
     def positions(self) -> tuple[FormNode, ...]:
         return () if self.build_positions is None else self.build_positions()
+
+    @cached_property
+    def rest(self) -> FormNode | None:
+        """Node for items after the fixed positions, or ``None`` when there is none."""
+        return None if self.build_rest is None else self.build_rest()
 
 
 @dataclass(frozen=True)

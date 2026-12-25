@@ -152,7 +152,14 @@ def _mismatches(node: FormNode, value: Any, *, levels: int = 4) -> _Mismatches:
             parts = [(node.items, item) for item in value]
         case TupleNode():
             parts = list(zip(node.positions, value, strict=False))
-            found.append((0, 0, abs(len(node.positions) - len(value)), 0))
+            extra = value[len(node.positions) :]
+            if extra:
+                if node.rest is not None:
+                    parts += [(node.rest, item) for item in extra]
+                elif not node.allow_extra:
+                    found.append((0, 0, len(extra), 0))
+            if len(value) < len(node.positions):
+                found.append((0, 0, len(node.positions) - len(value), 0))
         case ObjectNode():
             declared = {prop.name: prop.node for prop in node.properties}
             extra = [key for key in value if key not in declared]

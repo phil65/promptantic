@@ -108,14 +108,7 @@ class _Asker:
             case ArrayNode():
                 return await self._array(node, label, initial, depth)
             case TupleNode():
-                if node.nullable and not await self._confirm(
-                    f"Fill in {label or 'this'}", default=isinstance(initial, list | tuple)
-                ):
-                    return None
-                return [
-                    await self.ask(p, f"{label}[{i}]", _at(initial, i), required=True, depth=depth)
-                    for i, p in enumerate(node.positions)
-                ]
+                return await self._tuple(node, label, initial, depth)
             case ObjectNode() if node.is_map:
                 return await self._map(node, label, initial, depth)
             case ObjectNode():
@@ -265,6 +258,36 @@ class _Asker:
             )
             items.append(None if item is UNSET else item)
         return None if not items and _null_when_empty(node, initial) else items
+
+    async def _tuple(
+        self, node: TupleNode, label: str, initial: Any, depth: int
+    ) -> list[Any] | None:
+        if node.nullable and not await self._confirm(
+            f"Fill in {label or 'this'}", default=isinstance(initial, list | tuple)
+        ):
+            return None
+        items: list[Any] = [
+            await self.ask(p, f"{label}[{i}]", _at(initial, i), required=True, depth=depth)
+            for i, p in enumerate(node.positions)
+        ]
+        extra = list(initial[len(node.positions) :]) if isinstance(initial, list | tuple) else []
+        if node.rest is not None:
+            start = {len(node.positions) + i: v for i, v in enumerate(extra)}
+            for value in (await self._kept(node.rest, label, "[{}]", start)).values():
+                item = await self.ask(
+                    node.rest, f"{label}[{len(items)}]", value, required=True, depth=depth + 1
+                )
+                items.append(None if item is UNSET else item)
+            while (node.max_items is None or len(items) < node.max_items) and (
+                len(items) < (node.min_items or 0) or await self._confirm(f"Add an item to {label}")
+            ):
+                item = await self.ask(
+                    node.rest, f"{label}[{len(items)}]", UNSET, required=True, depth=depth + 1
+                )
+                items.append(None if item is UNSET else item)
+        elif node.allow_extra:
+            items.extend(extra)
+        return items
 
     async def _map(
         self, node: ObjectNode, label: str, initial: Any, depth: int
