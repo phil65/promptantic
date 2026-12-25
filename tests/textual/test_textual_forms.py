@@ -218,6 +218,29 @@ async def test_default_of_a_later_variant_is_kept() -> None:
     assert app.return_value == Holder()
 
 
+async def test_default_of_a_variant_with_a_pattern_python_cannot_read() -> None:
+    class Name(BaseModel):
+        name: Annotated[str, Field(pattern=r"^\p{Lu}")] = "Ada"
+
+    class Holder(BaseModel):
+        value: Address | Name = Name()
+
+    app = FormApp(target_for(Holder))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        name = inputs(app)[-1]
+        name.value = "ada"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        assert app.is_running  # pydantic checks the pattern
+        name.value = "Eva"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == Holder(value=Name(name="Eva"))
+
+
 async def test_initial_values_of_a_later_variant_are_kept() -> None:
     # the variant Select posts Changed when it mounts with the dog: that must not
     # replace the dog's editor (and its initial values) with an empty one

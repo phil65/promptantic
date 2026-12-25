@@ -8,6 +8,7 @@ checks are what a renderer shows next to a field as the user types.
 # checked: imported on first use on Python 3.15+ (PEP 810), a no-op before
 __lazy_modules__ = frozenset({"jsonschema"})
 
+import contextlib
 import datetime as dt
 from functools import cache
 import json
@@ -277,8 +278,11 @@ def _string_errors(node: StringNode, value: Any) -> list[str]:
         errors.append(f"At least {node.min_length} character(s)")
     if node.max_length is not None and len(value) > node.max_length:
         errors.append(f"At most {node.max_length} character(s)")
-    if node.pattern is not None and re.search(node.pattern, value) is None:
-        errors.append(f"Must match {node.pattern}")
+    if node.pattern is not None:
+        # pydantic's regex engine knows more than Python's, such as \p{L}: not checked here
+        with contextlib.suppress(re.PatternError):
+            if re.search(node.pattern, value) is None:
+                errors.append(f"Must match {node.pattern}")
     if node.format is not None and not _formats().conforms(value, node.format):
         errors.append(f"Not a valid {node.format}")
     return errors
