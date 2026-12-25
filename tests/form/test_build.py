@@ -320,3 +320,29 @@ def test_variants_of_one_type_have_their_format_as_label() -> None:
     assert isinstance(node, UnionNode)
     labels = [variant.label for variant in node.variants]
     assert labels == ["string (date)", "string (uuid)", "string"]
+
+
+def test_prefix_items_with_items_builds_tuple_with_rest() -> None:
+    schema = {
+        "type": "array",
+        "prefixItems": [{"type": "string"}],
+        "items": {"type": "integer"},
+        "minItems": 3,
+    }
+    node = build_form(schema)
+    assert isinstance(node, TupleNode)
+    assert len(node.positions) == 1
+    assert isinstance(node.rest, NumberNode)
+    assert node.rest.integer
+    assert node.min_items == 3  # noqa: PLR2004
+    assert node.allow_extra
+
+    closed = build_form({"type": "array", "prefixItems": [{"type": "string"}], "items": False})
+    assert isinstance(closed, TupleNode)
+    assert closed.rest is None
+    assert not closed.allow_extra
+
+    open_tuple = build_form({"type": "array", "prefixItems": [{"type": "string"}]})
+    assert isinstance(open_tuple, TupleNode)
+    assert open_tuple.rest is None
+    assert open_tuple.allow_extra

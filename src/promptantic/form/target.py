@@ -166,7 +166,10 @@ def _is_secret(node: FormNode, path: Path) -> bool:
         case ArrayNode(), _:
             parts = [node.items]
         case TupleNode(), int(index):
-            parts = list(node.positions[index : index + 1])
+            if index < len(node.positions):
+                parts = [node.positions[index]]
+            elif node.rest is not None:
+                parts = [node.rest]
         case ObjectNode(), name:
             parts = [prop.node for prop in node.properties if prop.name == name]
             if not parts and node.additional is not None:

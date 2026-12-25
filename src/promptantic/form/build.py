@@ -216,24 +216,48 @@ def _exclusive(s: Mapping[str, Any], keyword: str, legacy_bound: str) -> float |
             return None
 
 
+def _tuple(
+    positions: list[JsonSchema],
+    extra: Any,
+    s: dict[str, Any],
+    meta: Meta,
+    nullable: bool,
+    resolver: Resolver[Any],
+) -> TupleNode:
+    min_items = s.get("minItems")
+    max_items = s.get("maxItems")
+    match extra:
+        case Mapping():
+            rest_schema: JsonSchema | None = cast("JsonSchema", extra)
+            allow_extra = True
+        case True:
+            rest_schema = True
+            allow_extra = True
+        case False:
+            rest_schema = None
+            allow_extra = False
+        case _:  # absent: extra items are allowed unless maxItems caps the tuple
+            rest_schema = None
+            allow_extra = max_items is None or max_items > len(positions)
+    return TupleNode(
+        meta=meta,
+        nullable=nullable,
+        build_positions=lambda: tuple(_node(p, resolver) for p in positions),
+        build_rest=(lambda: _node(rest_schema, resolver)) if rest_schema is not None else None,
+        allow_extra=allow_extra,
+        min_items=min_items,
+        max_items=max_items,
+    )
+
+
 def _array(
     s: dict[str, Any], meta: Meta, nullable: bool, resolver: Resolver[Any]
 ) -> ArrayNode | TupleNode:
     if isinstance(prefix := s.get("prefixItems"), list):
-        positions = list(prefix)
-        return TupleNode(
-            meta=meta,
-            nullable=nullable,
-            build_positions=lambda: tuple(_node(p, resolver) for p in positions),
-        )
+        return _tuple(list(prefix), s.get("items", UNSET), s, meta, nullable, resolver)
     items = s.get("items", True)
     if isinstance(items, list):  # draft 4-7 tuple form
-        positions = list(items)
-        return TupleNode(
-            meta=meta,
-            nullable=nullable,
-            build_positions=lambda: tuple(_node(p, resolver) for p in positions),
-        )
+        return _tuple(list(items), s.get("additionalItems", UNSET), s, meta, nullable, resolver)
     return ArrayNode(
         meta=meta,
         nullable=nullable,

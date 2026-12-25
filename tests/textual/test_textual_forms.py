@@ -562,3 +562,42 @@ async def test_clearing_a_defaulted_field_does_not_silently_restore_default() ->
         app.action_submit()
         await pilot.pause()
     assert app.return_value == Item(name="", count=9)
+
+
+async def test_prefix_items_with_extra_items_in_textual() -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "cmd": {
+                "type": "array",
+                "prefixItems": [{"type": "string"}],
+                "items": {"type": "integer"},
+                "minItems": 3,
+            }
+        },
+        "required": ["cmd"],
+    }
+    # Starting extra items are preserved and editable, and more can be added
+    app = FormApp(target_for(schema), initial={"cmd": ["resize", 80, 24]})
+    async with app.run_test(size=(100, 50)) as pilot:
+        await pilot.pause()
+        lst = app.query_one(ListEditor)
+        await pilot.click(lst.query_children(".pa-add").first())
+        await pilot.pause()
+        lst.query(Input).last().value = "16"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == {"cmd": ["resize", 80, 24, 16]}
+
+    # Without `items`, extra starting values are kept untouched
+    open_schema = {
+        "type": "object",
+        "properties": {"cmd": {"type": "array", "prefixItems": [{"type": "string"}]}},
+    }
+    app = FormApp(target_for(open_schema), initial={"cmd": ["resize", 80, 24]})
+    async with app.run_test(size=(100, 50)) as pilot:
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == {"cmd": ["resize", 80, 24]}

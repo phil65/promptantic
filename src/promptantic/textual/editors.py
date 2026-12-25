@@ -351,16 +351,22 @@ class ListEditor(Editor):
                 for i, position in enumerate(self.node.positions):
                     value = initial[i] if i < len(initial) else UNSET
                     yield make_editor(position, (*self.path, i), value, self._register)
+                if self.node.rest is not None:
+                    fixed = len(self.node.positions)
+                    for i, value in enumerate(initial[fixed:], start=fixed):
+                        yield self._row(value, i)
             else:
                 for i, value in enumerate(initial):
                     yield self._row(value, i)
-        if isinstance(self.node, ArrayNode):
+        if isinstance(self.node, ArrayNode) or self.node.rest is not None:
             yield Button("+ Add", classes="pa-add", compact=True)
         yield self.errors_widget()
 
     def _row(self, value: Any, index: int) -> _Row:
-        node = cast("ArrayNode", self.node)
-        editor = make_editor(node.items, (*self.path, index), value, self._register)
+        """A row that can be removed; ``index``: its place in the value."""
+        item_node = self.node.items if isinstance(self.node, ArrayNode) else self.node.rest
+        assert item_node is not None
+        editor = make_editor(item_node, (*self.path, index), value, self._register)
         if isinstance(editor, ObjectEditor):
             editor.heading = f"#{index + 1}"  # rather than the item schema's (class) name
         editor.add_class("pa-entry")
@@ -368,7 +374,7 @@ class ListEditor(Editor):
 
     def _renumber(self) -> None:
         for i, editor in enumerate(self._editors()):
-            if isinstance(editor, ObjectEditor):
+            if isinstance(editor, ObjectEditor) and isinstance(editor.parent, _Row):
                 title = f"#{i + 1}"
                 editor.heading = title
                 for collapsible in editor.query_children(Collapsible):
@@ -380,7 +386,9 @@ class ListEditor(Editor):
     def _editors(self) -> list[Editor]:
         rows = self.query_children(".pa-rows").first(Vertical)
         if isinstance(self.node, TupleNode):
-            return list(rows.query_children(Editor))
+            fixed = list(rows.query_children(Editor))
+            extra = [row.query_children(Editor).first() for row in rows.query_children(_Row)]
+            return fixed + extra
         return [row.query_children(Editor).first() for row in rows.query_children(_Row)]
 
     def child_editors(self) -> list[Editor]:
@@ -402,6 +410,13 @@ class ListEditor(Editor):
     def get_value(self) -> Any | Unset:
         entered = [editor.get_value() for editor in self._editors()]
         values = [None if value is UNSET else value for value in entered]
+        if (
+            isinstance(self.node, TupleNode)
+            and self.node.rest is None
+            and self.node.allow_extra
+            and isinstance(self.initial, list | tuple)
+        ):
+            values.extend(self.initial[len(self.node.positions) :])
         empty = not values or (
             isinstance(self.node, TupleNode) and values.count(None) == len(values)
         )
@@ -411,7 +426,7 @@ class ListEditor(Editor):
         event.stop()
         if event.button.has_class("pa-add"):
             rows = self.query_children(".pa-rows").first(Vertical)
-            await rows.mount(self._row(UNSET, len(rows.query_children(_Row))))
+            await rows.mount(self._row(UNSET, len(self._editors())))
         elif event.button.has_class("pa-remove") and isinstance(event.button.parent, _Row):
             await event.button.parent.remove()
             self._renumber()
