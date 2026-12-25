@@ -206,10 +206,10 @@ async def test_invalid_default_is_asked_again_with_the_input_kept() -> None:
 
     # name, description, field name, type 2 (integer), required, default "abc",
     # field description, items (keep), sub-fields? n, another field? n
-    # -> "Please fix", asked again with everything as defaults: Enter keeps them,
-    # only the default is corrected to 7
+    # -> "Please fix", asked again with everything as defaults: Enter keeps them (and removes
+    # no field), only the default is corrected to 7
     first = "M\n\nn\n2\ny\nabc\n\n\nn\nn\n"
-    second = "\n\n\n\n\n7\n\n\nn\nn\n"
+    second = "\n\n\n\n\n\n7\n\n\nn\nn\n"
     lines: list[str] = []
     with create_pipe_input() as pipe:
         pipe.send_text(first + second)

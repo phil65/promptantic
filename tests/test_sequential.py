@@ -4,7 +4,7 @@ from typing import Annotated, Any, Literal
 from prompt_toolkit import PromptSession
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
-from pydantic import BaseModel, ConfigDict, Field, SecretStr
+from pydantic import BaseModel, ConfigDict, Field, SecretStr, create_model, field_validator
 from pydantic.alias_generators import to_camel
 import pytest
 
@@ -320,3 +320,80 @@ async def test_union_other_variant_starts_empty() -> None:
     # value 5, switch to the string variant (1): its prompt has no default, type "x"
     result, _ = await run(Either, "1\nx\n\n", initial={"value": 5})
     assert result == Either(value="x")
+
+
+class Names(BaseModel):
+    names: dict[int, str]
+
+
+class Tags(BaseModel):
+    tags: list[str]
+
+    @field_validator("tags")
+    @classmethod
+    def check(cls, tags: list[str]) -> list[str]:
+        if len(set(tags)) < len(tags):
+            raise ValueError("a tag is given twice")
+        return tags
+
+
+async def test_a_map_entry_with_a_wrong_key_can_be_removed() -> None:
+    first = "y\n1o\nten\ny\n7\nseven\nn\n"
+    # remove entries? y, keep "1o"? n, keep 7? (Enter), its value, add another one
+    second = "y\nn\n\n\ny\n10\nten\nn\n"
+    result, lines = await run(Names, first + second)
+    assert result == Names(names={7: "seven", 10: "ten"})
+    assert "Please fix:" in lines
+
+
+async def test_a_list_entry_can_be_removed() -> None:
+    first = "y\na\ny\na\ny\nb\nn\n"
+    # nothing to remove (Enter): the values are asked again, and still wrong
+    second = "\n\n\n\nn\n"
+    third = "y\n\nn\n\n\n\nn\n"
+    result, lines = await run(Tags, first + second + third)
+    assert result == Tags(tags=["a", "b"])
+    assert lines.count("Please fix:") == 2  # noqa: PLR2004
+
+
+async def test_choices_that_differ_in_case_only() -> None:
+    class Prefix(BaseModel):
+        unit: Literal["m", "M", "kilo"]
+
+    for typed, picked in (("M", "M"), ("m", "m"), ("2", "M"), ("KILO", "kilo")):
+        result, _ = await run(Prefix, f"{typed}\n")
+        assert result.unit == picked
+
+    class Ambiguous(BaseModel):
+        unit: Literal["Mm", "MM"]
+
+    result, _ = await run(Ambiguous, "mm\n\x15MM\n")  # neither of them: asked again
+    assert result.unit == "MM"
+
+
+@pytest.mark.parametrize(
+    ("kind", "question"),
+    [
+        (str, "Keep Names *.1o (ten)"),
+        (SecretStr, "Keep Names *.1o"),
+        (SecretStr | int, "Keep Names *.1o"),
+    ],
+)
+async def test_the_question_about_an_entry_does_not_show_secrets(kind: Any, question: str) -> None:
+    model = create_model("Model", names=(dict[int, kind], ...))
+    questions: list[str] = []
+
+    class Session(PromptSession[str]):
+        async def prompt_async(self, message: Any = None, **kwargs: Any) -> str:  # type: ignore[override]
+            questions.append(message)
+            return await super().prompt_async(message, **kwargs)
+
+    variant = "" if kind in (str, SecretStr) else "1\n"
+    keys = f"y\n1o\n{variant}ten\nn\n" + "y\nn\nn\n"  # remove entries, but not to keep "1o"
+    with create_pipe_input() as pipe:
+        pipe.send_text(keys)
+        session = Session(input=pipe, output=DummyOutput())
+        form = fill_sequential(model, session=session, echo=lambda _: None)
+        result = await asyncio.wait_for(form, timeout=10)
+    assert result.model_dump() == {"names": {}}
+    assert f"{question}? [Y/n]: " in questions

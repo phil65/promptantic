@@ -68,6 +68,7 @@ async def fill_sequential(
         echo(heading)
     value: Any = dict(initial) if initial is not None else UNSET
     while True:
+        asker.rounds += 1
         try:
             value = await asker.ask(root, "", value, required=True, depth=0)
         except EOFError, KeyboardInterrupt:  # Ctrl-D / Ctrl-C
@@ -84,6 +85,8 @@ async def fill_sequential(
 class _Asker:
     def __init__(self, session: PromptSession[str], echo: Callable[[str], None]) -> None:
         self.session = session
+        self.rounds = 0
+        """How often the form was asked: after an error, entries can be removed, too."""
         self.echo = echo
 
     async def ask(  # noqa: PLR0911
@@ -248,9 +251,10 @@ class _Asker:
         ):
             return None
         items: list[Any] = []
-        for i, value in enumerate(initial if isinstance(initial, list) else []):
+        start = dict(enumerate(initial)) if isinstance(initial, list) else {}
+        for value in (await self._kept(node.items, label, "[{}]", start)).values():
             item = await self.ask(
-                node.items, f"{label}[{i}]", value, required=True, depth=depth + 1
+                node.items, f"{label}[{len(items)}]", value, required=True, depth=depth + 1
             )
             items.append(None if item is UNSET else item)
         while (node.max_items is None or len(items) < node.max_items) and (
@@ -268,7 +272,8 @@ class _Asker:
         value_node = node.additional
         assert value_node is not None  # is_map
         result: dict[str, Any] = {}
-        for key, value in initial.items() if isinstance(initial, dict) else ():
+        start = initial if isinstance(initial, dict) else {}
+        for key, value in (await self._kept(value_node, label, ".{}", start)).items():
             result[key] = await self.ask(
                 value_node, f"{label}.{key}", value, required=True, depth=depth + 1
             )
@@ -325,6 +330,25 @@ class _Asker:
         start = initial if index == default else UNSET
         return await self.ask(variants[index].node, label, start, required=required, depth=depth)
 
+    async def _kept[K](
+        self, node: FormNode, label: str, suffix: str, entries: dict[K, Any]
+    ) -> dict[K, Any]:
+        """The entries of a list or map that the user doesn't remove (``node``: of an entry)."""
+        if not entries or self.rounds < 2:  # noqa: PLR2004
+            return entries
+        if not await self._confirm(f"Remove entries from {label or 'this'}"):
+            return entries
+        is_secret = node.meta.write_only or (isinstance(node, StringNode) and node.secret)
+        shows_values = isinstance(node, StringNode | NumberNode) and not is_secret
+        kept: dict[K, Any] = {}
+        for key, value in entries.items():
+            question = f"Keep {label}{suffix.format(key)}"
+            if shows_values and value is not None:
+                question += f" ({value})"
+            if await self._confirm(question, default=True):
+                kept[key] = value
+        return kept
+
     async def _confirm(self, question: str, *, default: bool = False) -> bool:
         answer = await self._prompt(f"{question}? [{'Y/n' if default else 'y/N'}]")
         answer = answer.strip().lower()
@@ -374,5 +398,7 @@ def _parse_pick(text: str, labels: list[str]) -> int | None:
     text = text.strip()
     if text.isdecimal() and 1 <= int(text) <= len(labels):
         return int(text) - 1
-    lowered = [label.lower() for label in labels]
-    return lowered.index(text.lower()) if text.lower() in lowered else None
+    if text in labels:
+        return labels.index(text)
+    matches = [i for i, label in enumerate(labels) if label.lower() == text.lower()]
+    return matches[0] if len(matches) == 1 else None
