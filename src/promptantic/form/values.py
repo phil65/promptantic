@@ -377,7 +377,7 @@ def _number_errors(node: NumberNode, value: Any) -> list[str]:
 
 
 def _is_multiple(value: float, step: float) -> bool:
-    if not math.isfinite(value):
-        return False
+    if not math.isfinite(value):  # a starting value: the final validation decides
+        return True
     quotient = value / step
     return math.isclose(quotient, round(quotient), abs_tol=1e-9)

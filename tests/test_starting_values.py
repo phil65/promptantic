@@ -381,7 +381,7 @@ async def test_empty_text_is_kept(form: Any) -> None:
 @FORMS
 async def test_non_finite_float_default_or_initial_is_kept(form: Any) -> None:
     class Rule(BaseModel):
-        limit: float = float("inf")
+        limit: Annotated[float, Field(multiple_of=0.5)] = float("inf")
         floor: float = 0.0
 
     assert await form(Rule) == Rule(limit=float("inf"), floor=0.0)
