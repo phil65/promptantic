@@ -13,7 +13,7 @@ from promptantic.form.values import matches_pattern
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterator, Mapping
+    from collections.abc import Iterable, Iterator, Mapping
 
     from jsonschema import FormatChecker
     from jsonschema.protocols import Validator
@@ -45,6 +45,57 @@ def schema_validator(
         checks["unevaluatedProperties"] = _unchecked
     cls = validators.extend(base, checks)
     return cls(schema, registry=Registry(), format_checker=checker)
+
+
+def find_errors(
+    validator: Validator, value: object, checker: FormatChecker
+) -> list[ValidationError]:
+    """Every error in ``value``, with messages that don't quote a secret.
+
+    A value is a secret if any schema that applies to it says so (``writeOnly`` or ``format:
+    password``), also one of an ``if`` / ``then`` or a second ``patternProperties`` entry,
+    which the form doesn't know about.
+    """
+    secrets: list[object] = []
+
+    def write_only(_validator: Any, flag: object, instance: object, _schema: object) -> _Errors:
+        if flag is True:
+            secrets.extend(_values_in(instance))
+        yield from ()
+
+    def format_(validator: Any, name: object, instance: object, schema: Any) -> _Errors:
+        if name == "password":
+            secrets.extend(_values_in(instance))
+        yield from Draft202012Validator.VALIDATORS["format"](validator, name, instance, schema)
+
+    # not checks but notes: a validator sees each value together with the schemas for it
+    noting = validators.extend(type(validator), {"writeOnly": write_only, "format": format_})
+    noting_validator = noting(validator.schema, registry=Registry(), format_checker=checker)
+    errors = list(noting_validator.iter_errors(value))
+    for error in errors:
+        if any(part in secrets for part in _values_in(error.instance)):
+            error.message = _without_value(error)
+    return errors
+
+
+def _values_in(value: object) -> list[object]:
+    """``value`` and what it contains; empty text gives nothing away."""
+    parts: Iterable[object] = ()
+    if isinstance(value, dict):
+        parts = value.values()
+    elif isinstance(value, list):
+        parts = value
+    return [*([] if value in ("", None) else [value]), *(v for p in parts for v in _values_in(p))]
+
+
+def _without_value(error: ValidationError) -> str:
+    value = repr(error.instance)
+    if error.message.startswith(value):  # "'abc' is too short"
+        return f"The value{error.message.removeprefix(value)}"
+    if error.validator in ("items", "prefixItems", "unevaluatedItems"):  # these quote the items
+        return "Items that aren't allowed"
+    # the others name keys or limits only, except for the schema ``false``
+    return error.message if error.validator else "No value is allowed"
 
 
 def _pattern(validator: Any, pattern: str, instance: object, _schema: object) -> _Errors:

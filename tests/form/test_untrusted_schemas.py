@@ -316,3 +316,50 @@ def test_plain_text_has_no_control_characters() -> None:
         plain_text("\x1b]52;c;QQ==\x07 \x9b31m\x7f\r")
         == "\ufffd]52;c;QQ==\ufffd \ufffd31m\ufffd\ufffd"
     )
+
+
+SECRET = {"type": "string", "writeOnly": True, "minLength": 10}
+CONDITIONAL = {
+    "type": "object",
+    "properties": {"kind": {"type": "string"}, "token": {"type": "string"}},
+    "if": {"properties": {"kind": {"const": "token"}}},
+    "then": {"properties": {"token": SECRET}},
+}
+
+
+@pytest.mark.parametrize(
+    ("schema", "value"),
+    [
+        (CONDITIONAL, {"kind": "token", "token": "hunter2"}),
+        ({**CONDITIONAL, "minProperties": 3}, {"kind": "token", "token": "hunter2"}),
+        (
+            {"type": "object", "patternProperties": {"^x-": {}, "^key-": SECRET}},
+            {"key-a": "hunter2"},
+        ),
+        (
+            {"type": "object", "additionalProperties": {"type": "string", "format": "password"}},
+            {"a": ["hunter2"]},
+        ),
+        ({"items": {"items": SECRET, "maxItems": 1}}, [["hunter2", "hunter2!"]]),
+        (
+            {"allOf": [{"properties": {"a": SECRET}}, {"properties": {"a": False}}]},
+            {"a": "hunter2"},
+        ),
+    ],
+)
+def test_messages_do_not_quote_secrets_the_form_does_not_know(schema: Any, value: Any) -> None:
+    with pytest.raises(FormValidationError) as error:
+        target_for(schema).validate(value)
+    assert "hunter2" not in str(error.value)
+    assert all(issue.message for issue in error.value.issues)
+
+
+def test_messages_quote_other_values() -> None:
+    schema = {**CONDITIONAL, "additionalProperties": {"type": "integer"}}
+    with pytest.raises(FormValidationError) as error:
+        target_for(schema).validate({"kind": "token", "token": "hunter2", "size": "big"})
+    messages = {issue.path: issue.message for issue in error.value.issues}
+    assert messages == {
+        ("token",): "The value is too short",
+        ("size",): "'big' is not of type 'integer'",
+    }

@@ -12,6 +12,7 @@ import json
 from typing import TYPE_CHECKING, Any
 
 from prompt_toolkit import PromptSession
+from prompt_toolkit.clipboard import InMemoryClipboard
 from prompt_toolkit.history import DummyHistory
 from prompt_toolkit.validation import ValidationError as PromptValidationError, Validator
 
@@ -197,7 +198,14 @@ class _Asker:
 
         default = "" if initial in (UNSET, None) else _format(node, initial)
         secret = isinstance(node, StringNode) and node.secret
-        text = await self._prompt(label, default=default, validator=check, secret=secret)
+        app = self.session.app
+        clipboard = app.clipboard  # what ctrl+u cuts can be pasted at the next prompts
+        if secret:
+            app.clipboard = InMemoryClipboard()
+        try:
+            text = await self._prompt(label, default=default, validator=check, secret=secret)
+        finally:
+            app.clipboard = clipboard
         value = parse_text(node, text)
         return None if value is UNSET and node.nullable and required else value
 

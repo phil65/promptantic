@@ -83,3 +83,17 @@ async def test_choice_label_of_another_type() -> None:
     result, lines = await run(schema, "['one']\n")
     assert result == {"a": 1}
     assert any("['one']" in line for line in lines)
+
+
+async def test_text_cut_in_a_secret_prompt_cannot_be_pasted_later() -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "a": {"type": "string"},
+            "token": {"type": "string", "format": "password"},
+            "note": {"type": "string"},
+        },
+    }
+    # ctrl+u cuts, ctrl+y pastes: what was cut at "a" is still there at "note"
+    result, _ = await run(schema, "public\x15a\nhunter2\x15other\n\x19\n")
+    assert result == {"a": "a", "token": "other", "note": "public"}

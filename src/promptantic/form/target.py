@@ -136,14 +136,16 @@ def _schema_validator() -> type[Validator]:
 
 
 def _schema_target(schema: Mapping[str, Any]) -> FormTarget[Any]:
-    from promptantic.form.validator import schema_validator
+    from promptantic.form.validator import find_errors, schema_validator
 
     checker = format_checker(lenient=False)
     validator = schema_validator(_schema_validator(), schema, checker)
 
     def validate(value: Any) -> Any:
         try:
-            errors = sorted(validator.iter_errors(value), key=lambda e: list(e.absolute_path))
+            errors = sorted(
+                find_errors(validator, value, checker), key=lambda e: list(e.absolute_path)
+            )
         except Exception as exc:  # e.g. nested too deeply, a number too large for a float
             msg = f"The value can't be checked ({type(exc).__name__})"
             raise FormValidationError([Issue(path=(), message=msg)]) from exc
