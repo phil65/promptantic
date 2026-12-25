@@ -238,6 +238,7 @@ def _fields_input(
 ) -> dict[str, Any]:
     """The fields of a model or dataclass that are set (``model_construct()`` may skip some)."""
     parents = (*parents, instance)
+    bytes_differ = _reads_own_bytes(instance)
     result: dict[str, Any] = {}
     for name, key in keys.items():
         try:
@@ -246,7 +247,7 @@ def _fields_input(
             continue
         if name in dumped:
             result[key] = _form_input(value, dumped[name], parents)
-            if not _is_plain(result[key]):
+            if not _is_plain(result[key], bytes_differ=bytes_differ):
                 text = _form_input(value, _json_field(instance, name, dumped[name]), parents)
                 if "**********" not in str(text):  # a masked secret (in a set)
                     result[key] = text
@@ -258,20 +259,28 @@ def _fields_input(
     return result
 
 
-def _is_plain(value: Any) -> bool:
+def _is_plain(value: Any, *, bytes_differ: bool) -> bool:
     """Whether ``value`` becomes the same JSON, no matter which field it's from."""
     match value:
         case bytes():  # the config of the model can say base64
-            return False
+            return not bytes_differ
         case dict():
-            return all(_is_plain(part) for item in value.items() for part in item)
+            parts = [part for item in value.items() for part in item]
+            return all(_is_plain(part, bytes_differ=bytes_differ) for part in parts)
         case list() | tuple() | set() | frozenset():
-            return all(map(_is_plain, value))
+            return all(_is_plain(part, bytes_differ=bytes_differ) for part in value)
     try:
         to_jsonable_python(value)
     except ValueError, TypeError:  # e.g. a ZoneInfo, which its field turns into text
         return False
     return True
+
+
+def _reads_own_bytes(instance: Any) -> bool:
+    """Whether bytes are read from JSON as they are written (``ser_json_bytes`` can be alone)."""
+    model = type(instance)
+    config = getattr(model, "model_config", None) or getattr(model, "__pydantic_config__", {})
+    return config.get("ser_json_bytes", "utf8") == config.get("val_json_bytes", "utf8")
 
 
 def _json_field(instance: Any, name: str, dumped: Any) -> Any:

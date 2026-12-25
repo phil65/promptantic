@@ -274,6 +274,20 @@ async def test_base64_bytes_are_kept(form: Any) -> None:
     assert (await form(Files)).blob == Files().blob
 
 
+@FORMS
+async def test_bytes_that_are_base64_in_output_only(form: Any) -> None:
+    """Without ``val_json_bytes``, the base64 text would be taken for the bytes."""
+
+    class Download(BaseModel):
+        data: bytes
+        parts: list[bytes] = []
+
+        model_config = ConfigDict(ser_json_bytes="base64")
+
+    download = Download(data=b"abcd", parts=[b"efgh"])
+    assert await form(Download, initial_values(download)) == download
+
+
 def test_secret_bytes_are_not_masked() -> None:
     """The JSON dump has only their mask."""
 
