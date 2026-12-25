@@ -40,6 +40,8 @@ if TYPE_CHECKING:
 
     from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
     from pydantic.fields import FieldInfo
+    from pydantic.json_schema import JsonSchemaValue
+    from pydantic_core import core_schema
 
     from promptantic.form.nodes import FormNode
 
@@ -311,15 +313,34 @@ def _input_name(name: str, info: FieldInfo | None) -> str:
 
 
 class _UnmaskedDefaults(GenerateJsonSchema):
-    """JSON Schema with the real defaults of secret fields.
+    """JSON Schema tailored for interactive forms on Python types.
 
-    pydantic writes a ``SecretStr`` default as ``"**********"``; a form taking that as
-    the starting value would replace the declared default with the mask. The forms show
-    secret fields masked.
+    * Unmasks ``SecretStr`` / ``SecretBytes`` defaults (the forms mask them in the UI).
+    * Emits ``Decimal`` as a single pattern-validated string so input isn't rounded through float.
+    * Marks ordered sequence schemas (``list[...]``, ``tuple[T, ...]``) with ``uniqueItems: false``
+      so lists of choices keep order and duplicates instead of becoming a multi-select set.
     """
 
     def encode_default(self, dft: Any) -> Any:
         return super().encode_default(unmask_secrets(dft))
+
+    def decimal_schema(self, schema: core_schema.DecimalSchema) -> JsonSchemaValue:
+        return {
+            "type": "string",
+            "pattern": self.build_decimal_pattern(schema),
+            "x-decimal": True,
+        }
+
+    def list_schema(self, schema: core_schema.ListSchema) -> JsonSchemaValue:
+        json_schema = super().list_schema(schema)
+        json_schema.setdefault("uniqueItems", False)
+        return json_schema
+
+    def tuple_schema(self, schema: core_schema.TupleSchema) -> JsonSchemaValue:
+        json_schema = super().tuple_schema(schema)
+        if "variadic_item_index" in schema and "prefixItems" not in json_schema:
+            json_schema.setdefault("uniqueItems", False)
+        return json_schema
 
 
 def _type_target(target: type[Any]) -> FormTarget[Any]:

@@ -133,7 +133,9 @@ def _hint(node: FormNode) -> str:
             }.get(fmt, fmt)
         case NumberNode(integer=True):
             return "whole number"
-        case NumberNode():
+        case NumberNode() | StringNode() if isinstance(
+            node, NumberNode
+        ) or node.meta.extensions.get("decimal"):
             return "number"
         case AnyNode():
             return "JSON"

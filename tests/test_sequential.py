@@ -1,4 +1,5 @@
 import asyncio
+from decimal import Decimal
 from typing import Annotated, Any, Literal
 
 from prompt_toolkit import PromptSession
@@ -397,3 +398,15 @@ async def test_the_question_about_an_entry_does_not_show_secrets(kind: Any, ques
         result = await asyncio.wait_for(form, timeout=10)
     assert result.model_dump() == {"names": {}}
     assert f"{question}? [Y/n]: " in questions
+
+
+async def test_decimal_is_asked_as_one_exact_field() -> None:
+    class Price(BaseModel):
+        amount: Decimal
+
+    # No union prompt; "1.1000" and high precision are preserved without float rounding
+    result, _ = await run(Price, "12345678901234567890.12\n")
+    assert result == Price(amount=Decimal("12345678901234567890.12"))
+    assert str(result.amount) == "12345678901234567890.12"
+    result, _ = await run(Price, "1.1000\n")
+    assert str(result.amount) == "1.1000"

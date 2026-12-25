@@ -144,6 +144,8 @@ class ArrayNode(NodeBase):
     min_items: int | None = None
     max_items: int | None = None
     unique: bool = False
+    allow_duplicates: bool = False
+    """Explicitly ordered / non-unique (``uniqueItems: false``), so not a multi-select set."""
     build_items: Callable[[], FormNode] | None = field(default=None, repr=False)
 
     @cached_property
@@ -156,7 +158,11 @@ class ArrayNode(NodeBase):
     @property
     def multi_choice(self) -> bool:
         """Items are choices and unique: a pick-several list rather than an item editor."""
-        return isinstance(self.items, ChoiceNode) and not self.items.fixed
+        return (
+            isinstance(self.items, ChoiceNode)
+            and not self.items.fixed
+            and not self.allow_duplicates
+        )
 
 
 @dataclass(frozen=True, eq=False)
