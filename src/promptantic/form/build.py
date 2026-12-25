@@ -119,7 +119,20 @@ def _label(value: Any) -> str:
     return value if isinstance(value, str) else repr(value)
 
 
+_MAX_MERGED = 1000
+"""Schemas merged for one node. Two that both have the same property give an ``allOf`` of
+them for it: twice as many at every level, if the schema contains itself."""
+
+
 def _node(schema: JsonSchema, resolver: Resolver[Any]) -> FormNode:
+    todo = [schema]
+    for _ in range(_MAX_MERGED):
+        if not todo:
+            break
+        part = todo.pop()
+        todo += part.get("allOf", ()) if isinstance(part, Mapping) else ()
+    else:
+        raise UnusableSchemaError("Too many schemas for one value")
     resolved, resolver = normalize_schema(schema, resolver)
     return _node_from(resolved, resolver)
 

@@ -8,18 +8,23 @@ from typing import TYPE_CHECKING, Any
 from jsonschema import Draft202012Validator, ValidationError, validators
 from referencing import Registry
 
+from promptantic.exceptions import SchemaError
 from promptantic.form.check import check_schema
 from promptantic.form.values import matches_pattern
 
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Iterator, Mapping
+    from collections.abc import Callable, Iterable, Iterator, Mapping
 
     from jsonschema import FormatChecker
     from jsonschema.protocols import Validator
 
 
 type _Errors = Iterator[ValidationError]
+
+_MAX_CHECKS = 200_000
+"""Keywords that are checked for one value: a few seconds. A short schema can ask for years,
+e.g. with ``allOf: [{items: A}, {items: A}]`` as ``A``, or with nested ``unevaluatedItems``."""
 
 
 def schema_validator(
@@ -55,8 +60,22 @@ def find_errors(
     A value is a secret if any schema that applies to it says so (``writeOnly`` or ``format:
     password``), also one of an ``if`` / ``then`` or a second ``patternProperties`` entry,
     which the form doesn't know about.
+
+    Raises:
+        SchemaError: It would take too long.
     """
     secrets: list[object] = []
+    checks = 0
+
+    def counted(check: Callable[..., Any]) -> Callable[..., Any]:
+        def counting(*args: Any) -> Any:
+            nonlocal checks
+            checks += 1
+            if checks > _MAX_CHECKS:
+                raise SchemaError("The schema is too complex for this value")
+            return check(*args)
+
+        return counting
 
     def write_only(_validator: Any, flag: object, instance: object, _schema: object) -> _Errors:
         if flag is True:
@@ -69,11 +88,14 @@ def find_errors(
         yield from Draft202012Validator.VALIDATORS["format"](validator, name, instance, schema)
 
     # not checks but notes: a validator sees each value together with the schemas for it
-    noting = validators.extend(type(validator), {"writeOnly": write_only, "format": format_})
+    noted = {"writeOnly": write_only, "format": format_}
+    keywords = {**type(validator).VALIDATORS, **noted}
+    noting = validators.extend(type(validator), {k: counted(v) for k, v in keywords.items()})
     noting_validator = noting(validator.schema, registry=Registry(), format_checker=checker)
     errors = list(noting_validator.iter_errors(value))
     for error in errors:
-        if any(part in secrets for part in _values_in(error.instance)):
+        # an object or list is never quoted (see target._issues_of)
+        if isinstance(error.instance, dict | list) or error.instance in secrets:
             error.message = _without_value(error)
     return errors
 

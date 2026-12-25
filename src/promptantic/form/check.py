@@ -24,6 +24,9 @@ if TYPE_CHECKING:
 _MAX_EXPANSION = 10_000
 """Schemas that apply to one and the same value, with all references followed."""
 
+_MAX_SEARCHED = 20_000
+"""Schemas looked at to find those that are referred to by ``$anchor`` or ``$id``."""
+
 _TYPES = frozenset({"string", "integer", "number", "boolean", "null", "array", "object"})
 
 
@@ -114,6 +117,7 @@ def check_schema(schema: Mapping[str, Any]) -> frozenset[str]:
 
 class _Checker:
     def __init__(self) -> None:
+        self._anchors = 0
         self.todo: list[tuple[Any, Resolver[Any]]] = []
         self.keywords: set[str] = set()
         self._sizes: dict[int, int | None] = {}  # by id(); None: being expanded
@@ -137,6 +141,7 @@ class _Checker:
             resolver = resolver.in_subresource(DRAFT202012.create_resource(schema))
             for keyword in ("$ref", "$dynamicRef"):
                 if keyword in schema:
+                    self._count_reference(schema[keyword])
                     target = resolver.lookup(schema[keyword])
                     size += self.expand(target.contents, target.resolver)
         except SchemaError, RecursionError:
@@ -150,6 +155,12 @@ class _Checker:
             raise SchemaError(f"The schema is too complex: {_short(schema)}")
         self._sizes[id(schema)] = size
         return size
+
+    def _count_reference(self, ref: str) -> None:
+        """Limit references by name: each one is searched in the whole schema."""
+        self._anchors += ref != "#" and not ref.startswith("#/")
+        if self._anchors * len(self._sizes) > _MAX_SEARCHED:
+            raise SchemaError("The schema has too many references by name")
 
 
 def _check_keywords(schema: Mapping[str, Any]) -> None:

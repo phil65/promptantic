@@ -175,7 +175,8 @@ def variant_index(node: UnionNode, value: Any) -> int | None:
             if variant.label == tag:
                 return i
     fitting = [i for i, variant in enumerate(variants) if _fits(variant.node, value)]
-    return min(fitting, key=lambda i: _mismatches(variants[i].node, value), default=0)
+    share = max(_MAX_COMPARED // len(variants), 20)
+    return min(fitting, key=lambda i: _mismatches(variants[i].node, value, left=[share]), default=0)
 
 
 type _Mismatches = tuple[int, int, int, int]
@@ -183,11 +184,20 @@ type _Mismatches = tuple[int, int, int, int]
 and keys that are allowed but not declared: from most to least telling."""
 
 
-def _mismatches(node: FormNode, value: Any, *, levels: int = 4) -> _Mismatches:
+_MAX_COMPARED = 5000
+"""Nodes compared with a starting value, to find the variant it belongs to."""
+_NOT_COMPARED = (1_000_000, 0, 0, 0)
+
+
+def _mismatches(node: FormNode, value: Any, *, levels: int = 4, left: list[int]) -> _Mismatches:
     """How far ``value`` is from what ``node`` describes, down to some levels of nesting.
 
-    Limited, as recursive unions would otherwise be compared in all combinations.
+    Limited, as recursive unions would otherwise be compared in all combinations
+    (``left``: how many nodes may be compared, counted down).
     """
+    left[0] -= len(node.variants) if isinstance(node, UnionNode) else 1
+    if left[0] < 0:
+        return _NOT_COMPARED
     if value is None and node.nullable:
         return (0, 0, 0, 0)
     if not _fits(node, value):
@@ -212,8 +222,10 @@ def _mismatches(node: FormNode, value: Any, *, levels: int = 4) -> _Mismatches:
                 parts = [(node.additional, value[key]) for key in extra]
             parts += [(declared[key], value[key]) for key in value if key in declared]
         case UnionNode():
-            found.append(min(_mismatches(v.node, value, levels=levels - 1) for v in node.variants))
-    found += [_mismatches(part, item, levels=levels - 1) for part, item in parts]
+            found.append(
+                min(_mismatches(v.node, value, levels=levels - 1, left=left) for v in node.variants)
+            )
+    found += [_mismatches(part, item, levels=levels - 1, left=left) for part, item in parts]
     kinds, keys, errors, undeclared = map(sum, zip(*found, strict=True))
     return kinds, keys, errors, undeclared
 
@@ -345,9 +357,16 @@ def _string_errors(node: StringNode, value: Any, python_patterns: bool) -> list[
         matches_pattern(node.pattern, value, python=python_patterns) is False
     ):
         errors.append(f"Must match {node.pattern}")
-    if node.format is not None and not _formats().conforms(value, node.format):
+    if node.format is not None and not _conforms(value, node.format):
         errors.append(f"Not a valid {node.format}")
     return errors
+
+
+def _conforms(value: str, format_: str) -> bool:
+    try:
+        return _formats().conforms(value, format_)
+    except RecursionError, OverflowError:  # `regex`: a pattern `re` can't compile
+        return False
 
 
 def _number_errors(node: NumberNode, value: Any) -> list[str]:
@@ -380,5 +399,5 @@ def _is_multiple(value: float, step: float) -> bool:
     try:
         quotient = value / step
         return math.isclose(quotient, round(quotient), abs_tol=1e-9)
-    except OverflowError:  # too large for a float: left to the final validation
+    except OverflowError, ValueError:  # too large for a float, or NaN: left to the final validation
         return True

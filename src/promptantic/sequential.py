@@ -51,6 +51,9 @@ if TYPE_CHECKING:
     from promptantic.form.nodes import Unset
 
 
+_MAX_UNASKED = 10_000
+"""Parts of a value that are filled in without a question (``const``, ``null``) in a row."""
+
 _YES = ("y", "yes", "j", "ja", "true", "1")
 _NO = ("n", "no", "nein", "false", "0")
 
@@ -109,10 +112,14 @@ class _Asker:
         self.echo = echo
         self.python_patterns = python_patterns
         self.asked = False
+        self._unasked = 0
 
     async def ask(  # noqa: PLR0911
         self, node: FormNode, label: str, initial: Any, *, required: bool, depth: int
     ) -> Any | Unset:
+        self._unasked += 1
+        if self._unasked > _MAX_UNASKED:  # e.g. `items: {const: 1}, minItems: 1e9`
+            raise SchemaError("The form has too many parts that aren't asked for")
         if initial is UNSET:
             initial = node.meta.default
         match node:
@@ -157,6 +164,7 @@ class _Asker:
         A secret's default is shown masked.
         """
         self.asked = True
+        self._unasked = 0
         masked = " [********]" if secret else f" [{default}]"
         shown = "" if default == "" else masked
 

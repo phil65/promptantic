@@ -89,6 +89,10 @@ _OPEN_SECTIONS = 50
 """Nested sections a form builds by itself; further ones are built when opened."""
 _OPEN_DEPTH = 10
 """How deep these may be nested (Textual gets very slow with deep nesting)."""
+_OPEN_FIELDS = 200
+"""Fields in these sections (Textual needs some milliseconds for each)."""
+_MAX_ROWS = 200
+"""Entries of a list or map with an editor each. Longer ones are edited as JSON."""
 
 
 def _content(text: object) -> Content:
@@ -127,6 +131,7 @@ class Editor(Widget):
         # these two count in the outermost editor
         self.python_patterns = False  # see FormTarget.python_patterns
         self._sections = 0  # built so far
+        self._fields_built = 0  # in these sections
 
     def on_mount(self) -> None:
         self._register(self.path, self)
@@ -234,7 +239,11 @@ class Editor(Widget):
         if len(editors) > _OPEN_DEPTH:
             return False
         outermost = editors[-1]
+        fields = len(node.properties) if isinstance(node, ObjectNode) else 1
+        if outermost._fields_built + fields > _OPEN_FIELDS:
+            return False
         outermost._sections += 1
+        outermost._fields_built += fields
         return outermost._sections <= _OPEN_SECTIONS
 
 
@@ -245,6 +254,19 @@ def make_editor(  # noqa: PLR0911
     if initial is UNSET:
         initial = node.meta.default
     match node:
+        case ArrayNode() | ObjectNode(is_map=True) if (
+            isinstance(initial, list | dict) and len(initial) > _MAX_ROWS
+        ):
+            editor = TextEditor(AnyNode(node.meta, node.nullable), path, initial, register)
+            item = node.items if isinstance(node, ArrayNode) else node.additional
+            plain = isinstance(item, StringNode | NumberNode | BooleanNode | ChoiceNode)
+            editor.masked = (
+                not plain
+                or (isinstance(item, StringNode) and item.secret)
+                or item.meta.write_only
+                or node.meta.write_only
+            )
+            return editor
         case StringNode() | NumberNode() | AnyNode():
             return TextEditor(node, path, initial, register)
         case BooleanNode():
@@ -290,6 +312,8 @@ class TextEditor(Editor):
     """Typed input: text, numbers, or free JSON."""
 
     node: StringNode | NumberNode | AnyNode
+    masked = False
+    """Shown as a secret (a long list whose items have secrets, or may have some)."""
 
     def compose(self) -> ComposeResult:
         node = self.node
@@ -300,7 +324,7 @@ class TextEditor(Editor):
         yield Input(
             value=text,
             placeholder=plain_text(_hint(node)),
-            password=isinstance(node, StringNode) and node.secret,
+            password=self.masked or (isinstance(node, StringNode) and node.secret),
             type=input_type,
             highlighter=_ShowControls(),
             compact=True,

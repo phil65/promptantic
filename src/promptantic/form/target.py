@@ -32,6 +32,7 @@ from pydantic import (
 from pydantic.json_schema import GenerateJsonSchema
 from pydantic_core import to_jsonable_python
 
+from promptantic.exceptions import SchemaError
 from promptantic.form.build import build_form
 from promptantic.form.nodes import ArrayNode, ObjectNode, StringNode, TupleNode, UnionNode
 from promptantic.form.values import format_checker
@@ -146,6 +147,8 @@ def _schema_target(schema: Mapping[str, Any]) -> FormTarget[Any]:
             errors = sorted(
                 find_errors(validator, value, checker), key=lambda e: list(e.absolute_path)
             )
+        except SchemaError as exc:
+            raise FormValidationError([Issue(path=(), message=str(exc))]) from exc
         except Exception as exc:  # e.g. nested too deeply, a number too large for a float
             msg = f"The value can't be checked ({type(exc).__name__})"
             raise FormValidationError([Issue(path=(), message=msg)]) from exc
