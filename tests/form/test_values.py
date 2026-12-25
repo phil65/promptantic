@@ -196,6 +196,27 @@ def test_schema_target_checks_date_time_and_uri() -> None:
     assert target.validate({"at": "2026-11-26T10:00:00Z", "link": "https://a.de"})
 
 
+def test_schema_target_accepts_null_for_openapi_nullable() -> None:
+    schema = {
+        "$defs": {"Note": {"type": "string", "minLength": 2}},
+        "type": "object",
+        "required": ["note", "kind", "ref_note"],
+        "properties": {
+            "note": {"type": "string", "minLength": 2, "nullable": True},
+            "kind": {"enum": ["a", "b"], "nullable": True},
+            "ref_note": {"$ref": "#/$defs/Note", "nullable": True},
+            "opt": {"type": "integer", "nullable": True},
+        },
+    }
+    target = target_for(schema)
+    nulls = {"note": None, "kind": None, "ref_note": None, "opt": None}
+    assert target.validate(nulls) == nulls
+    # non-null invalid values and missing required keys still fail as usual
+    with pytest.raises(FormValidationError) as exc_info:
+        target.validate({"note": "x", "kind": "c"})
+    assert {issue.path for issue in exc_info.value.issues} == {("note",), ("kind",), ("ref_note",)}
+
+
 def test_variant_index() -> None:
     class Cat(BaseModel):
         kind: Literal["cat"] = "cat"
