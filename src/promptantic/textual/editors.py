@@ -5,8 +5,9 @@ constraints, from :func:`~promptantic.form.field_errors`), and gives its current
 value (:meth:`Editor.get_value`). The whole value is validated on submit.
 """
 
+from enum import Enum
 import json
-from typing import TYPE_CHECKING, Any, ClassVar, cast
+from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
 from textual.containers import Horizontal, Vertical
 from textual.widget import Widget
@@ -37,12 +38,43 @@ if TYPE_CHECKING:
     from textual.app import ComposeResult
 
     from promptantic.form import FormNode
-    from promptantic.form.nodes import Unset
+    from promptantic.form.nodes import Unset, Variant
     from promptantic.form.target import Path
 
 
 type Registry = Callable[[Path, Editor], None]
-"""Called by every editor on mount, so the form can show issues at their path."""
+"""Called by every editor on mount (kept for callers that pass one)."""
+
+
+def _noop_register(_path: Path, _editor: Editor) -> None:
+    pass
+
+
+class _OtherVariant(Enum):
+    OTHER = "OTHER"
+
+
+OTHER_VARIANT: Final = _OtherVariant.OTHER
+"""Marker returned by :meth:`Editor.resolve` for an error belonging to an unpicked union variant."""
+
+type Resolved = Editor | Literal[_OtherVariant.OTHER]
+
+_PYDANTIC_VARIANT_NAMES: Final = {
+    "integer": "int",
+    "number": "float",
+    "string": "str",
+    "boolean": "bool",
+}
+
+
+def _variant_names(variant: Variant) -> set[str]:
+    """Names pydantic may put in an error path for ``variant``."""
+    names = {variant.label}
+    if variant.node.meta.title:
+        names.add(variant.node.meta.title)
+    if py_name := _PYDANTIC_VARIANT_NAMES.get(variant.label):
+        names.add(py_name)
+    return names
 
 
 class Editor(Widget):
@@ -54,7 +86,13 @@ class Editor(Widget):
     Editor > .pa-errors.-empty { display: none; }
     """
 
-    def __init__(self, node: FormNode, path: Path, initial: Any, register: Registry) -> None:
+    def __init__(
+        self,
+        node: FormNode,
+        path: Path,
+        initial: Any,
+        register: Registry = _noop_register,
+    ) -> None:
         super().__init__()
         self.node = node
         self.path = path
@@ -74,6 +112,19 @@ class Editor(Widget):
             FieldError: Input that can't become a value (e.g. text in a number field).
         """
         raise NotImplementedError
+
+    def child_editors(self) -> list[Editor]:
+        """Direct active child editors of this editor."""
+        return []
+
+    def _handles(self, part: str | int) -> bool:
+        """Whether ``part`` directly names one of this editor's children."""
+        del part
+        return False
+
+    def resolve(self, path: Path) -> Resolved:
+        """The editor for ``path`` inside this editor, or :data:`OTHER_VARIANT`."""
+        return self
 
     @property
     def _null_when_empty(self) -> bool:
@@ -95,7 +146,9 @@ class Editor(Widget):
         self.show_errors([] if value is UNSET else field_errors(self.node, value))
 
 
-def make_editor(node: FormNode, path: Path, initial: Any, register: Registry) -> Editor:  # noqa: PLR0911
+def make_editor(  # noqa: PLR0911
+    node: FormNode, path: Path, initial: Any, register: Registry = _noop_register
+) -> Editor:
     """The editor for ``node`` (``initial``: its starting value, or :data:`UNSET`)."""
     if initial is UNSET:
         initial = node.meta.default
@@ -289,26 +342,52 @@ class ListEditor(Editor):
                     value = initial[i] if i < len(initial) else UNSET
                     yield make_editor(position, (*self.path, i), value, self._register)
             else:
-                for value in initial:
-                    yield self._row(value)
+                for i, value in enumerate(initial):
+                    yield self._row(value, i)
         if isinstance(self.node, ArrayNode):
             yield Button("+ Add", classes="pa-add", compact=True)
         yield self.errors_widget()
 
-    def _row(self, value: Any) -> _Row:
+    def _row(self, value: Any, index: int) -> _Row:
         node = cast("ArrayNode", self.node)
-        index = len(self.query(".pa-rows > _Row")) if self.is_mounted else 0
         editor = make_editor(node.items, (*self.path, index), value, self._register)
         if isinstance(editor, ObjectEditor):
             editor.heading = f"#{index + 1}"  # rather than the item schema's (class) name
         editor.add_class("pa-entry")
         return _Row(editor, Button("✕", classes="pa-remove", compact=True))
 
+    def _renumber(self) -> None:
+        for i, editor in enumerate(self._editors()):
+            if isinstance(editor, ObjectEditor):
+                title = f"#{i + 1}"
+                editor.heading = title
+                for collapsible in editor.query_children(Collapsible):
+                    collapsible.title = title
+                for toggle in editor.query_children(".pa-toggle"):
+                    for label in toggle.query_children(Label):
+                        label.update(title)
+
     def _editors(self) -> list[Editor]:
         rows = self.query_children(".pa-rows").first(Vertical)
         if isinstance(self.node, TupleNode):
             return list(rows.query_children(Editor))
         return [row.query_children(Editor).first() for row in rows.query_children(_Row)]
+
+    def child_editors(self) -> list[Editor]:
+        return self._editors()
+
+    def _handles(self, part: str | int) -> bool:
+        return isinstance(part, int) and 0 <= part < len(self._editors())
+
+    def resolve(self, path: Path) -> Resolved:
+        if not path:
+            return self
+        head, *rest = path
+        if isinstance(head, int):
+            editors = self._editors()
+            if 0 <= head < len(editors):
+                return editors[head].resolve(tuple(rest))
+        return self
 
     def get_value(self) -> Any | Unset:
         entered = [editor.get_value() for editor in self._editors()]
@@ -321,9 +400,11 @@ class ListEditor(Editor):
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
         if event.button.has_class("pa-add"):
-            await self.query_children(".pa-rows").first(Vertical).mount(self._row(UNSET))
+            rows = self.query_children(".pa-rows").first(Vertical)
+            await rows.mount(self._row(UNSET, len(rows.query_children(_Row))))
         elif event.button.has_class("pa-remove") and isinstance(event.button.parent, _Row):
             await event.button.parent.remove()
+            self._renumber()
         self.check()
 
 
@@ -356,10 +437,30 @@ class MapEditor(Editor):
             Button("✕", classes="pa-remove", compact=True),
         )
 
+    def _rows(self) -> list[_Row]:
+        rows = self.query_children(".pa-rows").first(Vertical)
+        return list(rows.query_children(_Row))
+
+    def child_editors(self) -> list[Editor]:
+        return [row.query_children(Editor).first() for row in self._rows()]
+
+    def _handles(self, part: str | int) -> bool:
+        key = str(part)
+        return any(row.query_children(Input).first().value == key for row in self._rows())
+
+    def resolve(self, path: Path) -> Resolved:
+        if not path:
+            return self
+        head, *rest = path
+        key = str(head)
+        for row in self._rows():
+            if row.query_children(Input).first().value == key:
+                return row.query_children(Editor).first().resolve(tuple(rest))
+        return self
+
     def get_value(self) -> Any | Unset:
         result: dict[str, Any] = {}
-        rows = self.query_children(".pa-rows").first(Vertical)
-        for row in rows.query_children(_Row):
+        for row in self._rows():
             key = row.query_children(Input).first().value
             value = row.query_children(Editor).first().get_value()
             if key in result:
@@ -449,6 +550,22 @@ class ObjectEditor(Editor):
             return True
         return self.query_children(".pa-toggle").first().query_children(Switch).first().value
 
+    def child_editors(self) -> list[Editor]:
+        return list(self._editors.values()) if self._enabled() else []
+
+    def _handles(self, part: str | int) -> bool:
+        return isinstance(part, str) and part in self._editors
+
+    def resolve(self, path: Path) -> Resolved:
+        if not path or not self._enabled():
+            return self
+        head, *rest = path
+        if isinstance(head, str) and (editor := self._editors.get(head)) is not None:
+            if not editor.display:
+                return self
+            return editor.resolve(tuple(rest))
+        return self
+
     def get_value(self) -> Any | Unset:
         if not self._enabled():
             return None
@@ -501,12 +618,48 @@ class UnionEditor(Editor):
         index = variant_index(self.node, self.initial)
         return Select.NULL if index is None else index
 
-    def get_value(self) -> Any | Unset:
+    def _active_editor(self) -> Editor | None:
         holder = self.query_children(".pa-variant").first(Vertical)
         editors = list(holder.query_children(Editor))
-        if not editors:
+        return editors[0] if editors else None
+
+    def child_editors(self) -> list[Editor]:
+        active = self._active_editor()
+        return [active] if active is not None else []
+
+    def _handles(self, part: str | int) -> bool:
+        active = self._active_editor()
+        if active is None or self._shown is None:
+            return False
+        if str(part) in _variant_names(self.node.variants[self._shown]):
+            return True
+        return active._handles(part)
+
+    def resolve(self, path: Path) -> Resolved:
+        if not path:
+            return self
+        active = self._active_editor()
+        if active is None or self._shown is None:
+            return self
+        head, *rest = path
+        head_str = str(head)
+        variants = self.node.variants
+        if head_str in _variant_names(variants[self._shown]):
+            return active.resolve(tuple(rest))
+        if active._handles(head):
+            return active.resolve(path)
+        if any(
+            i != self._shown and head_str in _variant_names(variant)
+            for i, variant in enumerate(variants)
+        ):
+            return OTHER_VARIANT
+        return self
+
+    def get_value(self) -> Any | Unset:
+        active = self._active_editor()
+        if active is None:
             return None if self.node.nullable else UNSET
-        return editors[0].get_value()
+        return active.get_value()
 
     async def on_select_changed(self, event: Select.Changed) -> None:
         if event.select.parent is not self:

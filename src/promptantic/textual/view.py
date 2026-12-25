@@ -26,7 +26,7 @@ from promptantic.form import (
     build_form,
     target_for,
 )
-from promptantic.textual.editors import Editor, make_editor
+from promptantic.textual.editors import OTHER_VARIANT, Editor, make_editor
 
 
 if TYPE_CHECKING:
@@ -35,7 +35,22 @@ if TYPE_CHECKING:
     from textual.app import ComposeResult
 
     from promptantic.form import FormTarget
-    from promptantic.form.target import Path
+
+
+def _mark_field_errors(editor: Editor) -> bool:
+    """Mark every innermost editor whose ``get_value()`` raises :class:`FieldError`."""
+    child_failed = False
+    for child in editor.child_editors():
+        if _mark_field_errors(child):
+            child_failed = True
+    if child_failed:
+        return True
+    try:
+        editor.get_value()
+    except FieldError as exc:
+        editor.show_errors([str(exc)])
+        return True
+    return False
 
 
 class FormView(Widget):
@@ -75,11 +90,10 @@ class FormView(Widget):
         self.target = target
         self.root = build_form(target.schema)
         self.initial = dict(initial) if initial is not None else UNSET
-        self._editors: dict[Path, Editor] = {}
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="pa-fields"):
-            yield make_editor(self.root, (), self.initial, self._register)
+            yield make_editor(self.root, (), self.initial)
         yield Static("", id="pa-summary", classes="-empty")
 
     def on_mount(self) -> None:
@@ -92,8 +106,8 @@ class FormView(Widget):
                 widget.focus()
                 return
 
-    def _register(self, path: Path, editor: Editor) -> None:
-        self._editors[path] = editor
+    def _root_editor(self) -> Editor:
+        return self.query_one("#pa-fields").query_children(Editor).first()
 
     def value(self) -> Any:
         """The value entered so far, unvalidated.
@@ -101,44 +115,45 @@ class FormView(Widget):
         Raises:
             FieldError: Some input can't become a value.
         """
-        root = self.query_one("#pa-fields").query_children(Editor).first()
-        value = root.get_value()
+        value = self._root_editor().get_value()
         return {} if value is UNSET else value
 
     def submit(self) -> None:
         """Validate; post :class:`Submitted`, or show the problems at their fields."""
-        for editor in self._editors.values():
-            if editor.is_attached:
-                editor.show_errors([])
+        for editor in self.query(Editor):
+            editor.show_errors([])
+        root = self._root_editor()
         try:
             value = self.value()
         except FieldError as exc:
+            _mark_field_errors(root)
             self._summary([str(exc)])
             return
         try:
             result = self.target.validate(value)
         except FormValidationError as exc:
+            placed: dict[Editor, list[str]] = {}
             unplaced: list[str] = []
+            other_variant: list[str] = []
             for issue in exc.issues:
-                if editor := self._editor_for(issue.path):
-                    editor.show_errors([issue.message])
-                else:
+                target = root.resolve(issue.path) if issue.path else root
+                if target is OTHER_VARIANT:
+                    other_variant.append(issue.message)
+                elif target is root:
                     unplaced.append(issue.message)
-            self._summary(unplaced or ["Please fix the marked fields"])
+                else:
+                    placed.setdefault(target, []).append(issue.message)
+            if not placed and not unplaced:
+                unplaced = other_variant
+            for editor, messages in placed.items():
+                editor.show_errors(list(dict.fromkeys(messages)))
+            self._summary(list(dict.fromkeys(unplaced)) or ["Please fix the marked fields"])
             return
         self._summary([])
         self.post_message(self.Submitted(self, result))
 
     def cancel(self) -> None:
         self.post_message(self.Cancelled(self))
-
-    def _editor_for(self, path: Path) -> Editor | None:
-        """The editor of the longest prefix of ``path`` that's on screen."""
-        for end in range(len(path), 0, -1):
-            editor = self._editors.get(path[:end])
-            if editor is not None and editor.is_attached:
-                return editor
-        return None
 
     def _summary(self, messages: list[str]) -> None:
         summary = self.query_one("#pa-summary", Static)
