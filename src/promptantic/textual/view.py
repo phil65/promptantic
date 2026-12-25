@@ -7,7 +7,6 @@
 * :func:`fill_inline`: fill a form from a plain CLI; renders below the prompt.
 """
 
-from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from textual.app import App
@@ -25,12 +24,15 @@ from promptantic.form import (
     FormCancelledError,
     FormValidationError,
     build_form,
+    starting_value,
     target_for,
 )
 from promptantic.textual.editors import OTHER_VARIANT, Editor, make_editor
 
 
 if TYPE_CHECKING:
+    from collections.abc import Mapping
+
     from textual.app import ComposeResult
 
     from promptantic.form import FormTarget
@@ -88,12 +90,7 @@ class FormView(Widget):
         super().__init__(id=id)
         self.target = target
         self.root = build_form(target.schema)
-        if initial is None:
-            self.initial: Any = UNSET
-        elif isinstance(initial, Mapping):
-            self.initial = dict(initial)
-        else:
-            self.initial = initial
+        self.initial = starting_value(initial)
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="pa-fields"):

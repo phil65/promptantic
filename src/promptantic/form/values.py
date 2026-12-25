@@ -211,9 +211,8 @@ def format_text(node: StringNode | NumberNode | AnyNode, value: Any) -> str:
         is_json = node.content_media_type == "application/json"
         if value is None:
             return "null" if is_json and not node.nullable else ""
-        if not isinstance(value, str) or (is_json and not _is_json(value)):
+        if is_json and not (isinstance(value, str) and _is_json(value)):
             return json.dumps(value)
-        return value
     return "" if value is None else str(value)
 
 

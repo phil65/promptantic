@@ -43,7 +43,7 @@ async def fill(
         target: A JSON Schema (gives a dict), or a Python type such as a pydantic
             model or dataclass (gives an instance).
         title: Heading of the form (default: the schema's title).
-        initial: Starting values (default: the schema's defaults).
+        initial: Starting values, or an instance to edit (default: the schema's defaults).
         ui: ``textual`` (a form below the prompt), ``sequential`` (one prompt per field),
             or ``auto``: textual when it's installed and the terminal is interactive.
 

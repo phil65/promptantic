@@ -8,7 +8,6 @@ whole value is validated; on problems they're listed and the form is asked again
 with everything entered so far as the defaults.
 """
 
-from collections.abc import Mapping
 import math
 from typing import TYPE_CHECKING, Any
 
@@ -36,13 +35,14 @@ from promptantic.form import (
     field_errors,
     format_text,
     parse_text,
+    starting_value,
     target_for,
     variant_index,
 )
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
+    from collections.abc import Callable, Mapping
 
     from prompt_toolkit.document import Document
 
@@ -68,12 +68,7 @@ async def fill_sequential(
     root = build_form(form_target.schema)
     if heading := title or form_target.title:
         echo(heading)
-    if initial is None:
-        value: Any = UNSET
-    elif isinstance(initial, Mapping):
-        value = dict(initial)
-    else:
-        value = initial
+    value: Any = starting_value(initial)
     while True:
         asker.rounds += 1
         try:

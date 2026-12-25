@@ -29,6 +29,7 @@ from promptantic.form.target import (
     FormTarget,
     FormValidationError,
     Issue,
+    starting_value,
     target_for,
 )
 from promptantic.form.values import (
@@ -69,6 +70,7 @@ __all__ = [
     "format_text",
     "initial_value",
     "parse_text",
+    "starting_value",
     "target_for",
     "variant_index",
 ]

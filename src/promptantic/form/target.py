@@ -33,7 +33,14 @@ from pydantic.json_schema import GenerateJsonSchema
 from pydantic_core import to_jsonable_python
 
 from promptantic.form.build import build_form
-from promptantic.form.nodes import ArrayNode, ObjectNode, StringNode, TupleNode, UnionNode
+from promptantic.form.nodes import (
+    UNSET,
+    ArrayNode,
+    ObjectNode,
+    StringNode,
+    TupleNode,
+    UnionNode,
+)
 from promptantic.form.values import format_checker
 
 
@@ -46,7 +53,7 @@ if TYPE_CHECKING:
     from pydantic.json_schema import JsonSchemaValue
     from pydantic_core import core_schema
 
-    from promptantic.form.nodes import FormNode
+    from promptantic.form.nodes import FormNode, Unset
 
 
 type Path = tuple[str | int, ...]
@@ -207,6 +214,18 @@ def _dump(value: Any) -> Any:
         return _ANY.dump_python(value, by_alias=True, warnings=False)
     except TypeError:  # a set of models: their dicts aren't hashable. The parts are dumped alone
         return value
+
+
+def starting_value(initial: Any) -> Any | Unset:
+    """``initial`` as it's given to a form (``None``: :data:`UNSET`, no starting value).
+
+    Instances and other objects become the JSON-like value a form shows and edits.
+    """
+    if initial is None:
+        return UNSET
+    if isinstance(initial, Mapping):
+        return dict(initial)
+    return to_jsonable_python(unmask_secrets(initial))
 
 
 def _form_input(value: Any, dumped: Any, parents: tuple[Any, ...]) -> Any:  # noqa: PLR0911

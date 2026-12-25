@@ -354,6 +354,19 @@ async def test_root_model_and_json_fields_can_be_edited(form: Any) -> None:
 
 
 @FORMS
+async def test_starting_values_can_be_objects(form: Any) -> None:
+    class Item(BaseModel):
+        name: str = "bob"
+        day: dt.date = dt.date(2026, 1, 1)
+
+    item = Item(name="alice", day=dt.date(2026, 12, 24))
+    assert await form(Item, {"name": "alice", "day": item.day}) == item
+    assert await form(Item, item) == item
+    assert await form(list[Item], [item]) == [item]
+    assert await form(list[int], (1, 2)) == [1, 2]
+
+
+@FORMS
 async def test_non_finite_float_default_or_initial_is_kept(form: Any) -> None:
     class Rule(BaseModel):
         limit: float = float("inf")
