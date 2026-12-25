@@ -367,6 +367,18 @@ async def test_starting_values_can_be_objects(form: Any) -> None:
 
 
 @FORMS
+async def test_empty_text_is_kept(form: Any) -> None:
+    class Item(BaseModel):
+        name: str = "bob"
+        nick: str
+        code: Annotated[str, Field(min_length=2)] = ""  # a default isn't validated
+
+    item = Item(name="", nick="")
+    assert await form(Item, initial_values(item)) == item
+    assert await form(Item, {"nick": "x"}) == Item(nick="x")
+
+
+@FORMS
 async def test_non_finite_float_default_or_initial_is_kept(form: Any) -> None:
     class Rule(BaseModel):
         limit: float = float("inf")

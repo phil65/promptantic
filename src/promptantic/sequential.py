@@ -32,6 +32,8 @@ from promptantic.form import (
     TupleNode,
     UnionNode,
     build_form,
+    can_be_left_out,
+    empty_value,
     field_errors,
     format_text,
     parse_text,
@@ -169,6 +171,11 @@ class _Asker:
         def parse(text: str) -> Any | Unset:
             if non_finite and text == default:
                 return initial
+            if text == "" and not node.nullable:
+                optional = can_be_left_out(node, required=required)
+                value = empty_value(node, initial, optional=optional)
+                if value is not UNSET:
+                    return value
             return parse_text(node, text)
 
         def check(text: str) -> None:

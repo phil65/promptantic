@@ -362,12 +362,17 @@ class _UnmaskedDefaults(GenerateJsonSchema):
 
     * Unmasks ``SecretStr`` / ``SecretBytes`` defaults (the forms mask them in the UI).
     * Emits ``Decimal`` as a single pattern-validated string so input isn't rounded through float.
+    * Marks fields with a default (or a factory) that pydantic fills in when they're left out
+      (``x-filled-in``), so a form doesn't silently bring back a value the user removed.
     * Marks ordered sequence schemas (``list[...]``, ``tuple[T, ...]``) with ``uniqueItems: false``
       so lists of choices keep order and duplicates instead of becoming a multi-select set.
     """
 
     def encode_default(self, dft: Any) -> Any:
         return super().encode_default(unmask_secrets(dft))
+
+    def default_schema(self, schema: core_schema.WithDefaultSchema) -> JsonSchemaValue:
+        return {**super().default_schema(schema), "x-filled-in": True}
 
     def decimal_schema(self, schema: core_schema.DecimalSchema) -> JsonSchemaValue:
         return {

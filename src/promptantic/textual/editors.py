@@ -26,6 +26,8 @@ from promptantic.form import (
     StringNode,
     TupleNode,
     UnionNode,
+    can_be_left_out,
+    empty_value,
     field_errors,
     format_text,
     parse_text,
@@ -86,6 +88,9 @@ class Editor(Widget):
     Editor > .pa-errors { color: $text-error; height: auto; }
     Editor > .pa-errors.-empty { display: none; }
     """
+
+    can_leave_out = False
+    """Can be left out, without getting a default back (set by the containing object)."""
 
     def __init__(
         self,
@@ -229,12 +234,10 @@ class TextEditor(Editor):
         if text == "":
             if self.node.nullable:
                 return None
-            if self._initial_text or self.initial == "":
-                if isinstance(self.node, StringNode):
-                    return ""
-                raise FieldError("A value is required")
-        value = parse_text(self.node, text)
-        return None if value is UNSET and self.node.nullable and text == "" else value
+            value = empty_value(self.node, self.initial, optional=self.can_leave_out)
+            if value is not UNSET:
+                return value
+        return parse_text(self.node, text)
 
     def on_input_changed(self, event: Input.Changed) -> None:
         event.stop()
@@ -555,6 +558,7 @@ class ObjectEditor(Editor):
             editor = make_editor(
                 prop.node, (*self.path, prop.name), initial.get(prop.name, UNSET), self._register
             )
+            editor.can_leave_out = can_be_left_out(prop.node, required=prop.required)
             self._editors[prop.name] = editor
             if isinstance(prop.node, ChoiceNode) and prop.node.fixed:
                 editor.display = False
@@ -705,4 +709,5 @@ class UnionEditor(Editor):
         editor = make_editor(self.node.variants[index].node, self.path, initial, self._register)
         if isinstance(editor, ObjectEditor):
             editor.fold = False  # the select above already names it
+        editor.can_leave_out = self.can_leave_out
         return editor

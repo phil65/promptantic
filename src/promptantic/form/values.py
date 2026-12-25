@@ -216,6 +216,33 @@ def format_text(node: StringNode | NumberNode | AnyNode, value: Any) -> str:
     return "" if value is None else str(value)
 
 
+def empty_value(node: StringNode | NumberNode | AnyNode, initial: Any, *, optional: bool) -> Any:
+    """The value of a field that is empty, but had the starting value ``initial``.
+
+    Args:
+        node: The field.
+        initial: Its starting value.
+        optional: The field can be left out, without getting a default back.
+
+    Raises:
+        FieldError: The field needs a value, and empty text isn't one.
+    """
+    removed = format_text(node, initial) != ""
+    if not removed and initial != "":
+        return UNSET
+    if optional and (removed or node.meta.default == "" or field_errors(node, "")):
+        return UNSET
+    if isinstance(node, StringNode):
+        return ""
+    raise FieldError("A value is required")
+
+
+def can_be_left_out(node: FormNode, *, required: bool) -> bool:
+    """Whether a property can be left out, without getting a value back as its default."""
+    filled_in = node.meta.extensions.get("filled-in") and node.meta.default not in ("", None)
+    return not required and not filled_in
+
+
 def _is_json(text: str) -> bool:
     try:
         json.loads(text)

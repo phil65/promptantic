@@ -1,7 +1,7 @@
 import datetime as dt
 from decimal import Decimal
 from functools import partialmethod
-from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypedDict, cast
 
 from pydantic import BaseModel, Field, create_model, field_validator
 import pytest
@@ -563,6 +563,48 @@ async def test_clearing_a_defaulted_field_does_not_silently_restore_default() ->
         app.action_submit()
         await pilot.pause()
     assert app.return_value == Item(name="", count=9)
+
+
+async def _submit_emptied(target: Any, initial: dict[str, Any] | None) -> Any:
+    app = FormApp(target_for(target), initial=initial)
+    async with app.run_test(size=(100, 50)) as pilot:
+        await pilot.pause()
+        for field in inputs(app):
+            field.value = ""
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        errors = _shown_errors(app)
+    return errors or app.return_value
+
+
+async def test_emptied_optional_fields_without_a_default_are_left_out() -> None:
+    class Options(TypedDict, total=False):
+        age: int
+        nick: str
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "age": {"type": "integer", "default": 3},
+            "mail": {"type": "string", "format": "email"},
+            "size": {"type": ["integer", "string"]},
+            "extra": {},
+        },
+    }
+    assert await _submit_emptied(Options, {"age": 5, "nick": "bob"}) == {}
+    values = {"age": 5, "mail": "a@b.de", "size": 1, "extra": [1]}
+    assert await _submit_emptied(schema, values) == {}
+
+
+async def test_emptied_fields_do_not_get_a_default_back() -> None:
+    class Item(BaseModel):
+        name: str = Field(default_factory=lambda: "bob")
+        count: int = Field(default_factory=lambda: 3)
+        size: int | str = 5
+
+    errors = await _submit_emptied(Item, {"name": "alice", "count": 9})
+    assert errors == ["A value is required", "A value is required"]
 
 
 async def test_prefix_items_with_extra_items_in_textual() -> None:
