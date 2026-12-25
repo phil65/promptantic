@@ -15,10 +15,10 @@ def initial_values(model: BaseModel) -> dict[str, Any]:
 
     ``model_dump(mode="json")`` masks ``SecretStr`` / ``SecretBytes`` as
     ``"**********"``; accepting such a default would replace the real secret. The
-    forms show secret fields masked anyway. Keys are the aliases, like the form's
-    properties (the model's JSON Schema).
+    forms show secret fields masked anyway. Keys are the validation aliases, like the
+    form's properties (the model's JSON Schema); fields with ``exclude=True`` are kept.
     """
-    return to_jsonable_python(unmask_secrets(model.model_dump(by_alias=True)))
+    return to_jsonable_python(unmask_secrets(model))
 
 
 class ModelGenerator:

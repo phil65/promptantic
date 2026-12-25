@@ -461,6 +461,10 @@ class ObjectEditor(Editor):
             value = editor.get_value()
             if value is not UNSET:
                 result[name] = value
+        if isinstance(self.initial, dict):  # fields without an editor keep a starting value
+            for prop in self.node.properties:
+                if prop.node.meta.read_only and prop.name in self.initial:
+                    result[prop.name] = self.initial[prop.name]
         return result
 
     def on_switch_changed(self, event: Switch.Changed) -> None:

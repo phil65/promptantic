@@ -280,7 +280,9 @@ class _Asker:
         values = initial if isinstance(initial, dict) else {}
         result: dict[str, Any] = {}
         for prop in node.properties:
-            if prop.node.meta.read_only:
+            if prop.node.meta.read_only:  # not asked: keep a starting value
+                if prop.name in values:
+                    result[prop.name] = values[prop.name]
                 continue
             name = f"{'  ' * depth}{prop.label}{' *' if prop.required else ''}"
             value = await self.ask(
