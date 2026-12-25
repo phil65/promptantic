@@ -2,13 +2,13 @@
 
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, field_validator
 import pytest
 from textual.widgets import Collapsible, Input, Select, Static, Switch
 
 from promptantic.form import target_for
 from promptantic.textual import FormApp, editors
-from promptantic.textual.editors import ClosedEditor, ObjectEditor
+from promptantic.textual.editors import ClosedEditor, ObjectEditor, TextEditor
 
 
 TEXT = "[/x] [@click=app.quit]list[str][/] \\"
@@ -285,6 +285,40 @@ async def test_closed_sections_keep_their_starting_values(monkeypatch: pytest.Mo
         app.action_submit()
         await pilot.pause()
     assert [p.x for p in app.return_value.points] == [*range(11), -1]
+
+
+async def test_errors_show_at_the_field_of_an_opened_section(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setattr(editors, "_OPEN_SECTIONS", 1)
+
+    class Point(BaseModel):
+        x: int
+
+        @field_validator("x")
+        @classmethod
+        def is_small(cls, x: int) -> int:
+            if x > 9:  # noqa: PLR2004
+                msg = "too large"
+                raise ValueError(msg)
+            return x
+
+    class Path(BaseModel):
+        points: list[Point]
+
+    app = FormApp(target_for(Path), initial={"points": [{"x": 1}, {"x": 2}]})
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        section = app.query(ClosedEditor).last()
+        section.query_one(Collapsible).collapsed = False
+        await pilot.pause()
+        app.query(Input).last().value = "10"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        errors = [e for e in app.query(".pa-errors") if not e.has_class("-empty")]
+        assert [str(error.render()) for error in errors] == ["Value error, too large"]
+        assert errors[0].parent is app.query(TextEditor).last()
 
 
 async def test_pattern_re_cannot_compile() -> None:
