@@ -528,3 +528,37 @@ async def test_submit_keeps_unreadable_fields_marked() -> None:
         assert _shown_errors(editors[0]) == []
         assert _shown_errors(editors[1]) == ["Not a valid date"]
         assert "Not a valid date" in str(app.query_one("#pa-summary", Static).render())
+
+
+async def test_clearing_a_defaulted_field_does_not_silently_restore_default() -> None:
+    class Item(BaseModel):
+        name: str = "bob"
+        count: int = 3
+
+    # Clearing a string default submits ""; clearing a number default is an error
+    app = FormApp(target_for(Item))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        name, count = inputs(app)
+        name.value = ""
+        count.value = ""
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        assert app.is_running
+        assert "required" in str(app.query_one("#pa-summary", Static).render()).lower()
+        count.value = "5"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == Item(name="", count=5)
+
+    # Editing an instance and clearing name also submits "" instead of restoring "bob"
+    app = FormApp(target_for(Item), initial={"name": "alice", "count": 9})
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        inputs(app)[0].value = ""
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == Item(name="", count=9)

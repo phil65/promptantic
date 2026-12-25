@@ -8,7 +8,8 @@ whole value is validated; on problems they're listed and the form is asked again
 with everything entered so far as the defaults.
 """
 
-import json
+from collections.abc import Mapping
+import math
 from typing import TYPE_CHECKING, Any
 
 from prompt_toolkit import PromptSession
@@ -33,6 +34,7 @@ from promptantic.form import (
     UnionNode,
     build_form,
     field_errors,
+    format_text,
     parse_text,
     target_for,
     variant_index,
@@ -40,7 +42,7 @@ from promptantic.form import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable
 
     from prompt_toolkit.document import Document
 
@@ -56,7 +58,7 @@ async def fill_sequential(
     target: FormTarget[Any] | type[Any] | Mapping[str, Any],
     *,
     title: str | None = None,
-    initial: Mapping[str, Any] | None = None,
+    initial: Any = None,
     session: PromptSession[str] | None = None,
     echo: Callable[[str], None] = print,
 ) -> Any:
@@ -66,7 +68,12 @@ async def fill_sequential(
     root = build_form(form_target.schema)
     if heading := title or form_target.title:
         echo(heading)
-    value: Any = dict(initial) if initial is not None else UNSET
+    if initial is None:
+        value: Any = UNSET
+    elif isinstance(initial, Mapping):
+        value = dict(initial)
+    else:
+        value = initial
     while True:
         asker.rounds += 1
         try:
@@ -164,9 +171,20 @@ class _Asker:
         if node.meta.description:
             self.echo(f"  ({node.meta.description})")
         allow_empty = not required or node.nullable
+        default = format_text(node, initial)
+        non_finite = (
+            isinstance(node, NumberNode)
+            and isinstance(initial, float)
+            and not math.isfinite(initial)
+        )
+
+        def parse(text: str) -> Any | Unset:
+            if non_finite and text == default:
+                return initial
+            return parse_text(node, text)
 
         def check(text: str) -> None:
-            value = parse_text(node, text)
+            value = parse(text)
             if value is UNSET:
                 if not allow_empty:
                     raise FieldError("A value is required")
@@ -174,10 +192,9 @@ class _Asker:
             if errors := field_errors(node, value):
                 raise FieldError("; ".join(errors))
 
-        default = "" if initial in (UNSET, None) else _format(node, initial)
         secret = isinstance(node, StringNode) and node.secret
         text = await self._prompt(label, default=default, validator=check, secret=secret)
-        value = parse_text(node, text)
+        value = parse(text)
         return None if value is UNSET and node.nullable and required else value
 
     async def _boolean(self, node: BooleanNode, label: str, initial: Any) -> Any:
@@ -374,10 +391,6 @@ def _validator(check: Callable[[str], object]) -> Validator:
 def _non_empty(text: str) -> None:
     if not text.strip():
         raise FieldError("Enter a key")
-
-
-def _format(node: FormNode, value: Any) -> str:
-    return json.dumps(value) if isinstance(node, AnyNode) else str(value)
 
 
 def _null_when_empty(node: FormNode, initial: Any) -> bool:

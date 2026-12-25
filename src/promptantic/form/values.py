@@ -194,6 +194,30 @@ def _fits(node: FormNode, value: Any) -> bool:  # noqa: PLR0911
             return True
 
 
+def format_text(node: StringNode | NumberNode | AnyNode, value: Any) -> str:
+    """Format a starting value for display in a text input (``""`` when empty)."""
+    if value is UNSET:
+        return ""
+    if isinstance(node, AnyNode):
+        return json.dumps(value)
+    if isinstance(node, StringNode):
+        is_json = node.content_media_type == "application/json"
+        if value is None:
+            return "null" if is_json and not node.nullable else ""
+        if not isinstance(value, str) or (is_json and not _is_json(value)):
+            return json.dumps(value)
+        return value
+    return "" if value is None else str(value)
+
+
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
+
+
 def parse_text(node: StringNode | NumberNode | AnyNode, text: str) -> Any | Unset:
     """The value typed ``text`` stands for; :data:`UNSET` for empty input.
 
@@ -317,5 +341,7 @@ def _number_errors(node: NumberNode, value: Any) -> list[str]:
 
 
 def _is_multiple(value: float, step: float) -> bool:
+    if not math.isfinite(value):
+        return False
     quotient = value / step
     return math.isclose(quotient, round(quotient), abs_tol=1e-9)

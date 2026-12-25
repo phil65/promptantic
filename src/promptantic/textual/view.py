@@ -7,6 +7,7 @@
 * :func:`fill_inline`: fill a form from a plain CLI; renders below the prompt.
 """
 
+from collections.abc import Mapping
 from typing import TYPE_CHECKING, Any, ClassVar
 
 from textual.app import App
@@ -30,8 +31,6 @@ from promptantic.textual.editors import OTHER_VARIANT, Editor, make_editor
 
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
-
     from textual.app import ComposeResult
 
     from promptantic.form import FormTarget
@@ -83,13 +82,18 @@ class FormView(Widget):
         self,
         target: FormTarget[Any],
         *,
-        initial: Mapping[str, Any] | None = None,
+        initial: Any = None,
         id: str | None = None,  # noqa: A002 (Textual widget convention)
     ) -> None:
         super().__init__(id=id)
         self.target = target
         self.root = build_form(target.schema)
-        self.initial = dict(initial) if initial is not None else UNSET
+        if initial is None:
+            self.initial: Any = UNSET
+        elif isinstance(initial, Mapping):
+            self.initial = dict(initial)
+        else:
+            self.initial = initial
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="pa-fields"):
@@ -174,9 +178,7 @@ class FormPanel(Vertical):
     FormPanel > #pa-buttons Button { margin: 0 1 0 0; }
     """
 
-    def __init__(
-        self, target: FormTarget[Any], *, title: str | None, initial: Mapping[str, Any] | None
-    ) -> None:
+    def __init__(self, target: FormTarget[Any], *, title: str | None, initial: Any) -> None:
         super().__init__()
         self.form = FormView(target, initial=initial)
         self.title_text = title or target.title
@@ -217,7 +219,7 @@ class FormScreen(ModalScreen[Any]):
         target: FormTarget[Any] | type[Any] | Mapping[str, Any],
         *,
         title: str | None = None,
-        initial: Mapping[str, Any] | None = None,
+        initial: Any = None,
     ) -> None:
         super().__init__()
         self.panel = FormPanel(_as_target(target), title=title, initial=initial)
@@ -252,7 +254,7 @@ class FormApp(App[Any]):
         target: FormTarget[Any],
         *,
         title: str | None = None,
-        initial: Mapping[str, Any] | None = None,
+        initial: Any = None,
     ) -> None:
         super().__init__()
         self.panel = FormPanel(target, title=title, initial=initial)
@@ -291,7 +293,7 @@ async def fill_inline(
     target: FormTarget[Any] | type[Any] | Mapping[str, Any],
     *,
     title: str | None = None,
-    initial: Mapping[str, Any] | None = None,
+    initial: Any = None,
 ) -> Any:
     """Show the form below the prompt and return the validated result.
 
