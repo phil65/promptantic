@@ -1,4 +1,5 @@
 import datetime as dt
+from decimal import Decimal
 from functools import partialmethod
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
@@ -601,3 +602,19 @@ async def test_prefix_items_with_extra_items_in_textual() -> None:
         app.action_submit()
         await pilot.pause()
     assert app.return_value == {"cmd": ["resize", 80, 24]}
+
+
+async def test_decimal_input_does_not_round_through_float() -> None:
+    class Price(BaseModel):
+        amount: Decimal
+
+    app = FormApp(target_for(Price))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        inp = app.query_one(Input)
+        inp.value = "12345678901234567890.12"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == Price(amount=Decimal("12345678901234567890.12"))
+    assert str(app.return_value.amount) == "12345678901234567890.12"

@@ -264,6 +264,7 @@ def _array(
         min_items=s.get("minItems"),
         max_items=s.get("maxItems"),
         unique=bool(s.get("uniqueItems", False)),
+        allow_duplicates=s.get("uniqueItems") is False,
         build_items=lambda: _node(items, resolver),
     )
 
@@ -408,7 +409,7 @@ def _discriminator_mapping(s: Mapping[str, Any]) -> dict[str, str]:
     return {}
 
 
-def _variant_label(
+def _variant_label(  # noqa: PLR0911
     schema: Mapping[str, Any],
     raw: JsonSchema,
     discriminator: str | None,
@@ -427,6 +428,8 @@ def _variant_label(
         return str(title)
     if isinstance(ref, str):
         return ref.rsplit("/", 1)[-1]
+    if schema.get("x-decimal"):
+        return "decimal"
     types, _ = schema_types(schema)
     if types == ["array"] and isinstance(items := schema.get("items"), Mapping):
         item_types, _ = schema_types(items)

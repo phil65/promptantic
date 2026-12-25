@@ -322,7 +322,10 @@ def _string_errors(node: StringNode, value: Any) -> list[str]:
         # pydantic's regex engine knows more than Python's, such as \p{L}: not checked here
         with contextlib.suppress(re.PatternError):
             if re.search(node.pattern, value) is None:
-                errors.append(f"Must match {node.pattern}")
+                if node.meta.extensions.get("decimal"):
+                    errors.append("Enter a number")
+                else:
+                    errors.append(f"Must match {node.pattern}")
     if node.format is not None and not _formats().conforms(value, node.format):
         errors.append(f"Not a valid {node.format}")
     return errors

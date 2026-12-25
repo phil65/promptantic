@@ -4,8 +4,9 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass
 import datetime as dt
+from decimal import Decimal
 from enum import Enum
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 import warnings
 from zoneinfo import ZoneInfo, available_timezones
 
@@ -361,3 +362,35 @@ async def test_non_finite_float_default_or_initial_is_kept(form: Any) -> None:
     assert await form(Rule) == Rule(limit=float("inf"), floor=0.0)
     edited = Rule(limit=float("-inf"), floor=float("inf"))
     assert await form(Rule, initial_values(edited)) == edited
+
+
+@FORMS
+async def test_decimal_keeps_exact_precision_and_trailing_zeros(form: Any) -> None:
+    class Invoice(BaseModel):
+        amount: Decimal = Decimal("1.1000")
+        big: Decimal = Decimal("12345678901234567890.12")
+        opt: Decimal | None = None
+
+    result = await form(Invoice)
+    assert result == Invoice()
+    assert str(result.amount) == "1.1000"
+    assert str(result.big) == "12345678901234567890.12"
+    edited = Invoice(
+        amount=Decimal("0.0100"), big=Decimal("99999999999999999999.99"), opt=Decimal("2.50")
+    )
+    result = await form(Invoice, initial_values(edited))
+    assert result == edited
+    assert str(result.amount) == "0.0100"
+    assert str(result.big) == "99999999999999999999.99"
+    assert str(result.opt) == "2.50"
+
+
+@FORMS
+async def test_list_of_literals_keeps_order_and_duplicates(form: Any) -> None:
+    class Steps(BaseModel):
+        steps: list[Literal["a", "b", "c"]] = ["c", "a", "c"]
+        picks: set[Literal["a", "b", "c"]] = {"a", "c"}
+
+    result = await form(Steps)
+    assert result == Steps()
+    assert result.steps == ["c", "a", "c"]
