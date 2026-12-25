@@ -276,6 +276,20 @@ async def test_nullable_lists_and_maps_stay_none() -> None:
     assert result == Nullable()
 
 
+async def test_nullable_list_with_a_minimum_length_stays_none() -> None:
+    class Filled(BaseModel):
+        tags: Annotated[list[str], Field(min_length=1)] | None = None
+
+    result, _ = await run(Filled, "\n")
+    assert result == Filled()
+    result, _ = await run(Filled, "y\na\n\n")
+    assert result == Filled(tags=["a"])
+    result, _ = await run(Filled, "\n\n\n", initial={"tags": ["a"]})
+    assert result == Filled(tags=["a"])
+    result, _ = await run(Filled, "n\n", initial={"tags": ["a"]})
+    assert result == Filled()
+
+
 class Either(BaseModel):
     value: str | int = ""
     maybe: int | str | None = None

@@ -230,6 +230,14 @@ class _Asker:
     async def _array(
         self, node: ArrayNode, label: str, initial: Any, depth: int
     ) -> list[Any] | None:
+        if (
+            node.nullable
+            and node.min_items
+            and not await self._confirm(
+                f"Fill in {label or 'this'}", default=isinstance(initial, list)
+            )
+        ):
+            return None
         items: list[Any] = []
         for i, value in enumerate(initial if isinstance(initial, list) else []):
             item = await self.ask(
