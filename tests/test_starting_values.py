@@ -18,7 +18,9 @@ from pydantic import (
     BaseModel,
     ConfigDict,
     Field,
+    Json,
     PlainSerializer,
+    RootModel,
     SecretBytes,
     SecretStr,
 )
@@ -31,7 +33,7 @@ from promptantic.generator import initial_values
 from promptantic.sequential import fill_sequential
 
 
-async def sequential(target: type[Any], initial: dict[str, Any] | None = None) -> Any:
+async def sequential(target: Any, initial: Any = None) -> Any:
     """The form's result with every prompt accepted as it is."""
     with create_pipe_input() as pipe:
         pipe.send_text("\n" * 20)
@@ -40,7 +42,7 @@ async def sequential(target: type[Any], initial: dict[str, Any] | None = None) -
         return await asyncio.wait_for(form, timeout=10)
 
 
-async def textual(target: type[Any], initial: dict[str, Any] | None = None) -> Any:
+async def textual(target: Any, initial: Any = None) -> Any:
     pytest.importorskip("textual")
     from promptantic.textual import FormApp
 
@@ -297,3 +299,49 @@ def test_secret_bytes_are_not_masked() -> None:
 
     keys = Keys(key=SecretBytes(b"abc"), more={SecretBytes(b"def")})
     assert initial_values(keys) == {"key": "abc", "more": ["def"]}
+
+
+@FORMS
+async def test_none_in_any_field_is_kept(form: Any) -> None:
+    class Row(BaseModel):
+        value: Any
+        fallback: Any = 5
+        items: list[Any] = []
+        mapping: dict[str, Any] = {}
+
+    row = Row(value=None, fallback=None, items=[None, 1], mapping={"k": None})
+    assert await form(Row, initial_values(row)) == row
+
+
+@FORMS
+async def test_root_model_and_json_fields_can_be_edited(form: Any) -> None:
+    class Numbers(RootModel[list[int]]):
+        pass
+
+    class Count(RootModel[int]):
+        pass
+
+    class Job(BaseModel):
+        args: Json
+        default_obj: Json = {"k": 1}
+        text: Json = "hello"
+        nothing: Json = None
+
+    numbers = Numbers([1, 2])
+    assert await form(Numbers, initial_values(numbers)) == numbers
+    assert await form(list[int], [3, 4]) == [3, 4]
+    assert await form(Count, initial_values(Count(7))) == Count(7)
+
+    job = Job(args='{"a": 1}', text='"hi"', nothing="null")
+    assert await form(Job, initial_values(job)) == job
+
+
+@FORMS
+async def test_non_finite_float_default_or_initial_is_kept(form: Any) -> None:
+    class Rule(BaseModel):
+        limit: float = float("inf")
+        floor: float = 0.0
+
+    assert await form(Rule) == Rule(limit=float("inf"), floor=0.0)
+    edited = Rule(limit=float("-inf"), floor=float("inf"))
+    assert await form(Rule, initial_values(edited)) == edited

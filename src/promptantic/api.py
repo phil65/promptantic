@@ -19,7 +19,7 @@ async def fill[T](
     target: type[T] | FormTarget[T],
     *,
     title: str | None = None,
-    initial: Mapping[str, Any] | None = None,
+    initial: Any = None,
     ui: UI = "auto",
 ) -> T: ...
 @overload
@@ -27,14 +27,14 @@ async def fill(
     target: Mapping[str, Any],
     *,
     title: str | None = None,
-    initial: Mapping[str, Any] | None = None,
+    initial: Any = None,
     ui: UI = "auto",
 ) -> dict[str, Any]: ...
 async def fill(
     target: type[Any] | FormTarget[Any] | Mapping[str, Any],
     *,
     title: str | None = None,
-    initial: Mapping[str, Any] | None = None,
+    initial: Any = None,
     ui: UI = "auto",
 ) -> Any:
     """Ask the user to fill a form and return the validated result.

@@ -394,3 +394,37 @@ async def test_only_the_fields_scroll(fields: int, size: tuple[int, int]) -> Non
     async with app.run_test(size=size) as pilot:
         await pilot.pause()
         await check(app, pilot)
+
+
+async def test_clearing_a_defaulted_field_does_not_silently_restore_default() -> None:
+    class Item(BaseModel):
+        name: str = "bob"
+        count: int = 3
+
+    # Clearing a string default submits ""; clearing a number default is an error
+    app = FormApp(target_for(Item))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        name, count = inputs(app)
+        name.value = ""
+        count.value = ""
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        assert app.is_running
+        assert "required" in str(app.query_one("#pa-summary", Static).render()).lower()
+        count.value = "5"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == Item(name="", count=5)
+
+    # Editing an instance and clearing name also submits "" instead of restoring "bob"
+    app = FormApp(target_for(Item), initial={"name": "alice", "count": 9})
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        inputs(app)[0].value = ""
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == Item(name="", count=9)

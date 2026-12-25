@@ -5,7 +5,7 @@ constraints, from :func:`~promptantic.form.field_errors`), and gives its current
 value (:meth:`Editor.get_value`). The whole value is validated on submit.
 """
 
-import json
+import math
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
 from textual.containers import Horizontal, Vertical
@@ -26,6 +26,7 @@ from promptantic.form import (
     TupleNode,
     UnionNode,
     field_errors,
+    format_text,
     parse_text,
     variant_index,
 )
@@ -148,12 +149,12 @@ class TextEditor(Editor):
 
     def compose(self) -> ComposeResult:
         node = self.node
-        text = "" if self.initial in (UNSET, None) else self._format(self.initial)
+        self._initial_text = format_text(node, self.initial)
         input_type = "text"
         if isinstance(node, NumberNode):
             input_type = "integer" if node.integer else "number"
         yield Input(
-            value=text,
+            value=self._initial_text,
             placeholder=_hint(node),
             password=isinstance(node, StringNode) and node.secret,
             type=input_type,
@@ -161,13 +162,22 @@ class TextEditor(Editor):
         )
         yield self.errors_widget()
 
-    def _format(self, value: Any) -> str:
-        if isinstance(self.node, AnyNode):
-            return json.dumps(value)
-        return str(value)
-
     def get_value(self) -> Any | Unset:
         text = self.query_one(Input).value
+        if (
+            isinstance(self.node, NumberNode)
+            and isinstance(self.initial, float)
+            and not math.isfinite(self.initial)
+            and text == self._initial_text
+        ):
+            return self.initial
+        if text == "":
+            if self.node.nullable:
+                return None
+            if self._initial_text or self.initial == "":
+                if isinstance(self.node, StringNode):
+                    return ""
+                raise FieldError("A value is required")
         value = parse_text(self.node, text)
         return None if value is UNSET and self.node.nullable and text == "" else value
 

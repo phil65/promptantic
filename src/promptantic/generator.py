@@ -10,7 +10,7 @@ from promptantic.api import fill
 from promptantic.form.target import unmask_secrets
 
 
-def initial_values(model: BaseModel) -> dict[str, Any]:
+def initial_values(model: BaseModel) -> Any:
     """The instance's values as form starting values, with secrets unmasked.
 
     ``model_dump(mode="json")`` masks ``SecretStr`` / ``SecretBytes`` as
