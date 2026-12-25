@@ -65,6 +65,19 @@ async def test_invalid_input_is_asked_again() -> None:
     assert result.quantity == 2  # noqa: PLR2004
 
 
+async def test_other_digits_are_no_choice() -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "size": {"enum": ["s", "m"]},
+            "tags": {"type": "array", "items": {"enum": ["x", "y"]}, "uniqueItems": True},
+        },
+    }
+    # "²" is a digit for str.isdigit() but not for int(): rejected, then corrected
+    result, _ = await run(schema, "²\n\x7f2\n1,²\n\x7f2\n")
+    assert result == {"size": "m", "tags": ["x", "y"]}
+
+
 async def test_json_schema_gives_a_dict() -> None:
     schema = {
         "type": "object",
