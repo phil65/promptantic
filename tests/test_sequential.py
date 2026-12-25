@@ -427,6 +427,10 @@ async def test_prefix_items_with_extra_items() -> None:
     }
     result, _ = await run(open_schema, "\n", initial={"cmd": ["resize", 80, 24]})
     assert result == {"cmd": ["resize", 80, 24]}
+    # ... but asked for if minItems needs them
+    open_schema["properties"]["cmd"]["minItems"] = 2
+    result, _ = await run(open_schema, 'move\n{"x": 1}\nn\n')
+    assert result == {"cmd": ["move", {"x": 1}]}
 
 
 async def test_decimal_is_asked_as_one_exact_field() -> None:

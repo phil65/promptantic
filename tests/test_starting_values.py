@@ -30,7 +30,7 @@ from pydantic.alias_generators import to_camel
 import pytest
 
 from promptantic import SKIP_PROMPT_KEY
-from promptantic.form import build_form, target_for
+from promptantic.form import FormValidationError, build_form, target_for
 from promptantic.generator import initial_values
 from promptantic.sequential import fill_sequential
 
@@ -419,3 +419,19 @@ async def test_list_of_literals_keeps_order_and_duplicates(form: Any) -> None:
     result = await form(Steps)
     assert result == Steps()
     assert result.steps == ["c", "a", "c"]
+
+
+@FORMS
+async def test_tuples_of_older_drafts(form: Any) -> None:
+    items = {
+        "type": "array",
+        "items": [{"type": "string"}],
+        "additionalItems": {"type": "integer"},
+    }
+    schema = {"type": "object", "properties": {"cmd": items}}
+    assert await form(schema, {"cmd": ["resize", 80, 24]}) == {"cmd": ["resize", 80, 24]}
+    with pytest.raises(FormValidationError, match="cmd/1: 'x' is not of type 'integer'"):
+        target_for(schema).validate({"cmd": ["resize", "x"]})
+    items["additionalItems"] = False
+    with pytest.raises(FormValidationError, match="cmd: Items that aren't allowed"):
+        target_for(schema).validate({"cmd": ["resize", 80]})

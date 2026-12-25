@@ -237,7 +237,8 @@ def _tuple(
             rest_schema = None
             allow_extra = False
         case _:  # absent: extra items are allowed unless maxItems caps the tuple
-            rest_schema = None
+            # asked for only if minItems needs them, otherwise just kept
+            rest_schema = True if (min_items or 0) > len(positions) else None
             allow_extra = max_items is None or max_items > len(positions)
     return TupleNode(
         meta=meta,

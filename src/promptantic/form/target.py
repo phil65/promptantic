@@ -17,7 +17,7 @@ from functools import cache
 import json
 from typing import TYPE_CHECKING, Any, overload
 
-from jsonschema import Draft202012Validator, validators
+from jsonschema import Draft7Validator, Draft202012Validator, validators
 from pydantic import (
     AliasChoices,
     AliasPath,
@@ -122,12 +122,32 @@ def _nullable(check: Any) -> Any:
     return checked
 
 
+def _items(validator: Any, items: Any, instance: Any, schema: Any) -> Any:
+    """``items``, also as the list of positions it was before 2020-12."""
+    draft = Draft7Validator if isinstance(items, list) else Draft202012Validator
+    return draft.VALIDATORS["items"](validator, items, instance, schema)
+
+
+def _additional_items(validator: Any, items: Any, instance: Any, schema: Any) -> Any:
+    """The items after those positions; without them the keyword means nothing."""
+    if not isinstance(schema.get("items"), list):
+        return None
+    return Draft7Validator.VALIDATORS["additionalItems"](validator, items, instance, schema)
+
+
 @cache
 def _schema_validator() -> type[Validator]:
-    """Draft 2020-12 validator that also understands OpenAPI's ``nullable: true``."""
+    """Draft 2020-12 validator that also understands OpenAPI's ``nullable: true``.
+
+    And the tuples of older drafts: ``items`` as a list, with ``additionalItems``.
+    """
+    checks = {
+        **Draft202012Validator.VALIDATORS,
+        "items": _items,
+        "additionalItems": _additional_items,
+    }
     return validators.extend(
-        Draft202012Validator,
-        {name: _nullable(check) for name, check in Draft202012Validator.VALIDATORS.items()},
+        Draft202012Validator, {name: _nullable(check) for name, check in checks.items()}
     )
 
 
@@ -190,7 +210,7 @@ def _without_value(error: JsonSchemaValidationError) -> str:
     value = repr(error.instance)
     if error.message.startswith(value):  # "'abc' is too short"
         return f"The value{error.message.removeprefix(value)}"
-    if error.validator in ("items", "unevaluatedItems"):  # the messages quote these items
+    if error.validator in ("items", "additionalItems", "unevaluatedItems"):  # quoted there
         return "Items that aren't allowed"
     # the others name keys or limits only, except for the schema ``false``
     return error.message if error.validator else "No value is allowed"
