@@ -49,6 +49,7 @@ async def fill(
 
     Raises:
         FormCancelledError: The user cancelled.
+        PromptanticError: The Textual form ended with an error.
     """
     form_target = target if isinstance(target, FormTarget) else target_for(target)
     if ui == "auto":
