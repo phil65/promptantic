@@ -11,6 +11,7 @@ __lazy_modules__ = frozenset({"jsonschema"})
 
 from collections.abc import Mapping
 from dataclasses import dataclass
+import json
 from typing import TYPE_CHECKING, Any, overload
 
 from jsonschema import Draft202012Validator
@@ -139,9 +140,18 @@ def _type_target(target: type[Any]) -> FormTarget[Any]:
 
     def validate(value: Any) -> Any:
         try:
-            # the form's value is JSON-like (dates as text, tuples as lists), which models
-            # with strict=True only accept in lax mode
-            return adapter.validate_python(value, strict=False)
+            text = json.dumps(value)
+        except TypeError, ValueError:  # the starting values had other objects
+            text = None
+        try:
+            try:
+                return adapter.validate_python(value)
+            except ValidationError:
+                if text is None:
+                    raise
+                # The form's value is JSON-like: strict types take dates as text, tuples as
+                # lists, ... from JSON only
+                return adapter.validate_json(text)
         except ValidationError as exc:
             issues = [
                 Issue(path=tuple(error["loc"]), message=error["msg"]) for error in exc.errors()

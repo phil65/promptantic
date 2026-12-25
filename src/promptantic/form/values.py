@@ -39,10 +39,13 @@ if TYPE_CHECKING:
 
 _SCHEME = re.compile(r"[A-Za-z][A-Za-z0-9+.-]*")
 
+_NUMBER = re.compile(r"[+-]?(?:[0-9]+\.?[0-9]*|\.[0-9]+)")
+"""What pydantic reads as a Unix timestamp instead of a date (``20261126``: in 1970)."""
+
 
 def _is_datetime(value: object) -> bool:
     if isinstance(value, str):
-        if value.isdecimal():  # "20261126": pydantic would read it as a Unix timestamp
+        if _NUMBER.fullmatch(value):
             return False
         dt.datetime.fromisoformat(value)  # raises ValueError
     return True
@@ -154,12 +157,16 @@ def parse_text(node: StringNode | NumberNode | AnyNode, text: str) -> Any | Unse
     """The value typed ``text`` stands for; :data:`UNSET` for empty input.
 
     Raises:
-        FieldError: ``text`` isn't a number (number fields) or JSON (free fields).
+        FieldError: ``text`` isn't a number (number fields) or JSON (free fields), or is
+            a number (date fields).
     """
     if text == "" and not (isinstance(node, StringNode) and node.min_length == 0):
         return UNSET
     match node:
         case StringNode():
+            if node.format in ("date", "date-time") and _NUMBER.fullmatch(text):
+                msg = f"Not a valid {node.format}"
+                raise FieldError(msg)
             return text
         case NumberNode(integer=True):
             try:

@@ -2,7 +2,7 @@ import datetime as dt
 from enum import Enum
 from typing import Annotated, Literal
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, StrictInt
 import pytest
 
 from promptantic.form import (
@@ -163,6 +163,26 @@ def test_strict_model_accepts_the_values_of_the_form() -> None:
     )
     with pytest.raises(FormValidationError):
         target_for(Strict).validate({**value, "at": "noon"})
+
+
+def test_validation_from_json_changes_nothing_else() -> None:
+    class Mixed(BaseModel):
+        number: Annotated[int, Field(strict=True)] = 1
+        either: dt.date | str = ""
+        first: Annotated[StrictInt | str, Field(union_mode="left_to_right")] = 1
+
+    # as pydantic takes the values itself: text stays text in a union, numbers are no text
+    assert target_for(Mixed).validate({"either": "2026-11-26"}).either == "2026-11-26"
+    assert target_for(Mixed).validate({"first": "5"}).first == "5"
+    with pytest.raises(FormValidationError, match="number: Input should be a valid integer"):
+        target_for(Mixed).validate({"number": "5"})
+
+
+@pytest.mark.parametrize("text", ["20261126", "-5", "+5", "5.5", "5.", ".5", "0"])
+@pytest.mark.parametrize("fmt", ["date", "date-time"])
+def test_a_number_is_no_date(fmt: str, text: str) -> None:
+    with pytest.raises(FieldError, match=f"Not a valid {fmt}"):
+        parse_text(StringNode(meta=Meta(), format=fmt), text)
 
 
 def test_schema_target_checks_date_time_and_uri() -> None:
