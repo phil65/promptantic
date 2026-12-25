@@ -54,6 +54,16 @@ class FieldSpec(BaseModel):
     items: ItemType = Field(default="string", description="Item type (for lists)")
     fields: list[FieldSpec] = Field(default=[], description="Its fields (for objects)")
 
+    @field_validator("name")
+    @classmethod
+    def _check_name(cls, value: str) -> str:
+        """Reject names pydantic doesn't allow (its other methods can be field names)."""
+        protected = value.startswith(("model_dump", "model_validate")) and hasattr(BaseModel, value)
+        if protected or value == "model_config":
+            msg = f"{value!r} is reserved by pydantic"
+            raise ValueError(msg)
+        return value
+
     @field_validator("default")
     @classmethod
     def _check_default(cls, value: str | None, info: ValidationInfo) -> str | None:
