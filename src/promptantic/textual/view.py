@@ -147,12 +147,15 @@ class FormView(Widget):
 
 
 class FormPanel(Vertical):
-    """A titled :class:`FormView` with Submit / Cancel buttons."""
+    """A titled :class:`FormView` with Submit / Cancel buttons; only its fields scroll."""
 
     DEFAULT_CSS = """
-    FormPanel { height: auto; }
-    FormPanel > #pa-title { text-style: bold; margin: 0 0 1 0; }
-    FormPanel > #pa-buttons { height: auto; margin: 1 0 0 0; }
+    FormPanel { height: auto; max-height: 100%; overflow: hidden; }
+    FormPanel > #pa-title { dock: top; text-style: bold; margin: 0 0 1 0; }
+    FormPanel > FormView { max-height: 1fr; }
+    FormPanel > FormView > #pa-fields { max-height: 1fr; }
+    FormPanel > FormView > #pa-summary { dock: bottom; }
+    FormPanel > #pa-buttons { dock: bottom; height: auto; margin: 1 0 0 0; }
     FormPanel > #pa-buttons Button { margin: 0 1 0 0; }
     """
 

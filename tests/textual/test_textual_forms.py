@@ -1,7 +1,7 @@
 from functools import partialmethod
-from typing import TYPE_CHECKING, Annotated, Any, Literal
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, create_model, field_validator
 import pytest
 from textual.app import App
 from textual.widgets import Input, Select, Static, Switch
@@ -356,3 +356,41 @@ async def test_map_entries_without_a_key_of_their_own_are_errors() -> None:
         app.action_submit()
         await pilot.pause()
     assert app.return_value == Inventory(stock={"c": 1, "b": 2})
+
+
+def _is_visible(app: App[Any], selector: str) -> bool:
+    region = app.screen.query_one(selector).region
+    rows = (region.y, region.bottom - 1)
+    if not all(0 <= y < app.size.height for y in rows):
+        return False
+    return all(app.screen.get_widget_at(region.x + 1, y)[0].id == selector[1:] for y in rows)
+
+
+@pytest.mark.parametrize("fields", [2, 5, 20])
+@pytest.mark.parametrize("size", [(120, 40), (80, 24), (80, 14)])
+async def test_only_the_fields_scroll(fields: int, size: tuple[int, int]) -> None:
+    """Title, message and buttons stay on the screen, however small it is."""
+    model = create_model("Config", **{f"field{i}": (int, ...) for i in range(fields)})
+
+    async def check(app: App[Any], pilot: Pilot[Any]) -> None:
+        assert app.focused is app.screen.query(Input).first()
+        cast("Any", app if isinstance(app, FormApp) else app.screen).action_submit()
+        await pilot.pause()
+        for selector in ("#pa-title", "#pa-summary", "#pa-submit", "#pa-cancel"):
+            assert _is_visible(app, selector)
+        last = app.screen.query(Input).last()
+        last.focus()
+        await pilot.pause()
+        await pilot.wait_for_scheduled_animations()
+        assert app.screen.get_widget_at(last.region.x + 1, last.region.y)[0] is last
+
+    app: App[Any] = App()
+    async with app.run_test(size=size) as pilot:
+        app.push_screen(FormScreen(model, title="Config"))
+        await pilot.pause()
+        await pilot.pause()
+        await check(app, pilot)
+    app = FormApp(target_for(model))
+    async with app.run_test(size=size) as pilot:
+        await pilot.pause()
+        await check(app, pilot)
