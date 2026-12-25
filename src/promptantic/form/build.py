@@ -407,4 +407,5 @@ def _variant_label(
     if types == ["array"] and isinstance(items := schema.get("items"), Mapping):
         item_types, _ = schema_types(items)
         return f"list of {item_types[0]}" if item_types else "list"
-    return types[0] if types else (_infer_type(schema) or "value")
+    label = types[0] if types else (_infer_type(schema) or "value")
+    return f"{label} ({schema['format']})" if schema.get("format") else label

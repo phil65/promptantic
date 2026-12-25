@@ -312,3 +312,11 @@ def test_type_list_is_a_union_sharing_the_constraints() -> None:
     assert isinstance(integer, NumberNode)
     assert integer.integer
     assert integer.minimum == 1
+
+
+def test_variants_of_one_type_have_their_format_as_label() -> None:
+    texts = [{"type": "string", "format": "date"}, {"type": "string", "format": "uuid"}]
+    node = build_form({"anyOf": [*texts, {"type": "string"}]})
+    assert isinstance(node, UnionNode)
+    labels = [variant.label for variant in node.variants]
+    assert labels == ["string (date)", "string (uuid)", "string"]
