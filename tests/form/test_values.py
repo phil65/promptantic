@@ -1,4 +1,5 @@
 import datetime as dt
+from decimal import Decimal
 from enum import Enum
 from typing import Annotated, Literal
 
@@ -290,3 +291,28 @@ def test_variant_index_of_a_deep_value_in_a_recursive_union() -> None:
     assert variant_index(form, value) == 0  # without comparing all 2^50 combinations
     assert variant_index(form, {"next": {"x": 1}}) == 0
     assert variant_index(form, {"x": 1, "next": value}) == 1
+
+
+def test_decimals_are_checked_while_typing() -> None:
+    class Price(BaseModel):
+        amount: Annotated[
+            Decimal, Field(ge=1, lt=10, multiple_of=Decimal("0.05"), decimal_places=2)
+        ]
+
+    node = build_form(target_for(Price).schema)
+    assert isinstance(node, ObjectNode)
+    amount = node.properties[0].node
+    assert isinstance(amount, StringNode)
+    assert parse_text(amount, " 1_0.50 ") == "10.50"
+    assert field_errors(amount, "1.10") == []
+    assert field_errors(amount, "0.95") == ["At least 1"]
+    assert field_errors(amount, "10") == ["Less than 10"]
+    assert field_errors(amount, "1.11") == ["A multiple of 0.05"]
+    assert field_errors(amount, "1.105") == ["Too many digits"]
+    assert field_errors(amount, "inf") == ["Enter a finite number"]
+    assert field_errors(amount, "abc") == ["Enter a number"]
+    # another schema may use these keys, too
+    other = {"type": "string", "pattern": "(", "x-decimal": True}
+    for limits in ("no", {"ge": "no", "le": "nan", "gt": None, "multiple_of": 0}):
+        node = build_form({**other, "x-decimal-limits": limits})
+        assert field_errors(node, "5") == []

@@ -602,9 +602,10 @@ async def test_emptied_fields_do_not_get_a_default_back() -> None:
         name: str = Field(default_factory=lambda: "bob")
         count: int = Field(default_factory=lambda: 3)
         size: int | str = 5
+        price: Decimal = Decimal("1.50")
 
     errors = await _submit_emptied(Item, {"name": "alice", "count": 9})
-    assert errors == ["A value is required", "A value is required"]
+    assert errors == ["A value is required"] * 3
 
 
 async def test_prefix_items_with_extra_items_in_textual() -> None:

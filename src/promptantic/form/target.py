@@ -384,7 +384,7 @@ class _UnmaskedDefaults(GenerateJsonSchema):
     * Emits ``Decimal`` as a single pattern-validated string so input isn't rounded through float.
     * Marks fields with a default (or a factory) that pydantic fills in when they're left out
       (``x-filled-in``), so a form doesn't silently bring back a value the user removed.
-    * Marks ordered sequence schemas (``list[...]``, ``tuple[T, ...]``) with ``uniqueItems: false``
+    * Marks ordered sequences (``list[...]``, ``tuple[T, ...]``, ...) with ``uniqueItems: false``
       so lists of choices keep order and duplicates instead of becoming a multi-select set.
     """
 
@@ -395,16 +395,26 @@ class _UnmaskedDefaults(GenerateJsonSchema):
         return {**super().default_schema(schema), "x-filled-in": True}
 
     def decimal_schema(self, schema: core_schema.DecimalSchema) -> JsonSchemaValue:
-        return {
+        json_schema: JsonSchemaValue = {
             "type": "string",
             "pattern": self.build_decimal_pattern(schema),
             "x-decimal": True,
         }
+        limits = {key: schema.get(key) for key in ("ge", "gt", "le", "lt", "multiple_of")}
+        if limits := {key: str(limit) for key, limit in limits.items() if limit is not None}:
+            json_schema["x-decimal-limits"] = limits
+        return json_schema
 
     def list_schema(self, schema: core_schema.ListSchema) -> JsonSchemaValue:
         json_schema = super().list_schema(schema)
         json_schema.setdefault("uniqueItems", False)
         return json_schema
+
+    def deque_schema(self, schema: core_schema.DequeSchema) -> JsonSchemaValue:
+        return {"uniqueItems": False, **super().deque_schema(schema)}
+
+    def generator_schema(self, schema: core_schema.GeneratorSchema) -> JsonSchemaValue:
+        return {"uniqueItems": False, **super().generator_schema(schema)}
 
     def tuple_schema(self, schema: core_schema.TupleSchema) -> JsonSchemaValue:
         json_schema = super().tuple_schema(schema)

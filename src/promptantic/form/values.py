@@ -10,6 +10,7 @@ __lazy_modules__ = frozenset({"jsonschema"})
 
 import contextlib
 import datetime as dt
+from decimal import Decimal, InvalidOperation
 from functools import cache
 import json
 import math
@@ -232,7 +233,7 @@ def empty_value(node: StringNode | NumberNode | AnyNode, initial: Any, *, option
         return UNSET
     if optional and (removed or node.meta.default == "" or field_errors(node, "")):
         return UNSET
-    if isinstance(node, StringNode):
+    if isinstance(node, StringNode) and not node.meta.extensions.get("decimal"):
         return ""
     raise FieldError("A value is required")
 
@@ -265,6 +266,8 @@ def parse_text(node: StringNode | NumberNode | AnyNode, text: str) -> Any | Unse
             if node.format in ("date", "date-time") and _NUMBER.fullmatch(text):
                 msg = f"Not a valid {node.format}"
                 raise FieldError(msg)
+            if node.meta.extensions.get("decimal"):  # kept as text, so it isn't rounded
+                return text.strip().replace("_", "")
             return text
         case NumberNode(integer=True):
             try:
@@ -339,6 +342,8 @@ def field_errors(node: FormNode, value: Any) -> list[str]:  # noqa: PLR0911
 def _string_errors(node: StringNode, value: Any) -> list[str]:
     if not isinstance(value, str):
         return ["Expected text"]
+    if node.meta.extensions.get("decimal"):
+        return _decimal_errors(node, value)
     errors = []
     if node.min_length is not None and len(value) < node.min_length:
         errors.append(f"At least {node.min_length} character(s)")
@@ -348,13 +353,47 @@ def _string_errors(node: StringNode, value: Any) -> list[str]:
         # pydantic's regex engine knows more than Python's, such as \p{L}: not checked here
         with contextlib.suppress(re.PatternError):
             if re.search(node.pattern, value) is None:
-                if node.meta.extensions.get("decimal"):
-                    errors.append("Enter a number")
-                else:
-                    errors.append(f"Must match {node.pattern}")
+                errors.append(f"Must match {node.pattern}")
     if node.format is not None and not _formats().conforms(value, node.format):
         errors.append(f"Not a valid {node.format}")
     return errors
+
+
+def _decimal_errors(node: StringNode, text: str) -> list[str]:
+    """Like :func:`_number_errors`, for a number that is kept as text."""
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        return ["Enter a number"]
+    with contextlib.suppress(re.PatternError):
+        if node.pattern is not None and re.search(node.pattern, text) is None:
+            return ["Too many digits" if value.is_finite() else "Enter a finite number"]
+    if value.is_nan():
+        return []
+    bounds = _decimal_limits(node)
+    errors = []
+    if "ge" in bounds and value < bounds["ge"]:
+        errors.append(f"At least {bounds['ge']}")
+    if "le" in bounds and value > bounds["le"]:
+        errors.append(f"At most {bounds['le']}")
+    if "gt" in bounds and value <= bounds["gt"]:
+        errors.append(f"More than {bounds['gt']}")
+    if "lt" in bounds and value >= bounds["lt"]:
+        errors.append(f"Less than {bounds['lt']}")
+    with contextlib.suppress(ArithmeticError):  # too large for a remainder
+        if "multiple_of" in bounds and value % bounds["multiple_of"]:
+            errors.append(f"A multiple of {bounds['multiple_of']}")
+    return errors
+
+
+def _decimal_limits(node: StringNode) -> dict[str, Decimal]:
+    """The usable limits; any schema can have the ``x-decimal-limits`` key."""
+    limits = node.meta.extensions.get("decimal-limits")
+    bounds: dict[str, Decimal] = {}
+    for key, limit in limits.items() if isinstance(limits, dict) else ():
+        with contextlib.suppress(InvalidOperation):
+            bounds[key] = Decimal(str(limit))
+    return {key: bound for key, bound in bounds.items() if not bound.is_nan()}
 
 
 def _number_errors(node: NumberNode, value: Any) -> list[str]:

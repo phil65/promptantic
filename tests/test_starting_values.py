@@ -422,6 +422,14 @@ async def test_list_of_literals_keeps_order_and_duplicates(form: Any) -> None:
 
 
 @FORMS
+async def test_deque_of_literals_keeps_order_and_duplicates(form: Any) -> None:
+    class Steps(BaseModel):
+        steps: deque[Literal["a", "b", "c"]] = deque(["c", "a", "c"])
+
+    assert await form(Steps) == Steps()
+
+
+@FORMS
 async def test_tuples_of_older_drafts(form: Any) -> None:
     items = {
         "type": "array",
