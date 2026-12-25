@@ -75,6 +75,11 @@ class Editor(Widget):
         """
         raise NotImplementedError
 
+    @property
+    def _null_when_empty(self) -> bool:
+        """An empty list or map is still the ``null`` (or missing value) it started as."""
+        return self.node.nullable and (self.initial is UNSET or self.initial is None)
+
     def show_errors(self, messages: list[str]) -> None:
         errors = self.query_children(".pa-errors").first(Static)
         errors.update("\n".join(messages))
@@ -240,7 +245,10 @@ class MultiChoiceEditor(Editor):
 
     def get_value(self) -> Any | Unset:
         items = cast("ChoiceNode", self.node.items)
-        return [items.choices[i].value for i in sorted(self.query_one(SelectionList).selected)]
+        selected = sorted(self.query_one(SelectionList).selected)
+        if not selected and self._null_when_empty:
+            return None
+        return [items.choices[i].value for i in selected]
 
 
 class NullEditor(Editor):
@@ -303,8 +311,12 @@ class ListEditor(Editor):
         return [row.query_children(Editor).first() for row in rows.query_children(_Row)]
 
     def get_value(self) -> Any | Unset:
-        values = [editor.get_value() for editor in self._editors()]
-        return [None if value is UNSET else value for value in values]
+        entered = [editor.get_value() for editor in self._editors()]
+        values = [None if value is UNSET else value for value in entered]
+        empty = not values or (
+            isinstance(self.node, TupleNode) and values.count(None) == len(values)
+        )
+        return None if empty and self._null_when_empty else values
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
@@ -349,10 +361,14 @@ class MapEditor(Editor):
         rows = self.query_children(".pa-rows").first(Vertical)
         for row in rows.query_children(_Row):
             key = row.query_children(Input).first().value
+            value = row.query_children(Editor).first().get_value()
+            if key in result:
+                raise FieldError("Every entry needs a different key")
             if key:
-                value = row.query_children(Editor).first().get_value()
                 result[key] = None if value is UNSET else value
-        return result
+            elif not (value is UNSET or value is None or value is False or value in ([], {})):
+                raise FieldError("Enter a key for every entry")  # not for a row left empty
+        return None if not result and self._null_when_empty else result
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()

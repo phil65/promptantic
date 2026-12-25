@@ -239,3 +239,56 @@ async def test_map_and_tuple_editors() -> None:
         app.action_submit()
         await pilot.pause()
     assert app.return_value == Inventory(stock={"b": 2, "c": 5}, size=(3, 4))
+
+
+class Nullable(BaseModel):
+    tags: list[str] | None = None
+    scores: dict[str, int] | None = None
+    sizes: set[Literal["s", "m"]] | None = None
+    pair: tuple[int, int] | None = None
+
+
+async def test_nullable_lists_and_maps_stay_none() -> None:
+    empty = Nullable(tags=[], scores={}, sizes=set(), pair=(1, 2))
+    for initial in (Nullable(), empty):
+        app = FormApp(target_for(Nullable), initial=initial.model_dump(mode="json"))
+        async with app.run_test() as pilot:
+            await pilot.pause()
+            app.action_submit()
+            await pilot.pause()
+        assert app.return_value == initial
+
+
+async def test_half_filled_nullable_tuple_is_an_error() -> None:
+    app = FormApp(target_for(Nullable))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        inputs(app)[-1].value = "2"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        assert app.is_running
+        inputs(app)[-2].value = "1"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == Nullable(pair=(1, 2))
+
+
+async def test_map_entries_without_a_key_of_their_own_are_errors() -> None:
+    app = FormApp(target_for(Inventory), initial={"stock": {"a": 1, "b": 2}})
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        key = inputs(app)[0]
+        summary = app.query_one("#pa-summary", Static)
+        for text, message in (("", "Enter a key"), ("b", "different key")):
+            key.value = text
+            await pilot.pause()
+            app.action_submit()
+            await pilot.pause()
+            assert message in str(summary.render())
+        key.value = "c"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == Inventory(stock={"c": 1, "b": 2})
