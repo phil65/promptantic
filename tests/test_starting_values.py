@@ -19,6 +19,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PlainSerializer,
+    Secret,
     SecretBytes,
     SecretStr,
 )
@@ -297,3 +298,18 @@ def test_secret_bytes_are_not_masked() -> None:
 
     keys = Keys(key=SecretBytes(b"abc"), more={SecretBytes(b"def")})
     assert initial_values(keys) == {"key": "abc", "more": ["def"]}
+
+
+@FORMS
+async def test_generic_secret_values_are_not_masked(form: Any) -> None:
+    class TokenConfig(BaseModel):
+        token: Secret[str] = Secret("default-token")
+        pin: Secret[int] = Secret(1234)
+        more: set[Secret[str]] = {Secret("extra")}
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")
+        assert await form(TokenConfig) == TokenConfig()
+    edited = TokenConfig(token=Secret("real"), pin=Secret(9999), more={Secret("k1")})
+    assert initial_values(edited) == {"token": "real", "pin": 9999, "more": ["k1"]}
+    assert await form(TokenConfig, initial_values(edited)) == edited

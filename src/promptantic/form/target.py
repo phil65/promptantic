@@ -13,15 +13,17 @@ from collections.abc import Iterator, Mapping
 import contextlib
 import dataclasses
 from dataclasses import dataclass
+from functools import cache
 import json
 from typing import TYPE_CHECKING, Any, overload
 
-from jsonschema import Draft202012Validator
+from jsonschema import Draft202012Validator, validators
 from pydantic import (
     AliasChoices,
     AliasPath,
     BaseModel,
     RootModel,
+    Secret,
     SecretBytes,
     SecretStr,
     TypeAdapter,
@@ -39,6 +41,7 @@ if TYPE_CHECKING:
     from collections.abc import Callable
 
     from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
+    from jsonschema.protocols import Validator
     from pydantic.fields import FieldInfo
 
     from promptantic.form.nodes import FormNode
@@ -100,8 +103,27 @@ def target_for(target: type[Any] | Mapping[str, Any]) -> FormTarget[Any]:
     return _type_target(target)
 
 
+def _nullable(check: Any) -> Any:
+    """Wrap a jsonschema validator keyword so OpenAPI ``nullable: true`` accepts ``None``."""
+
+    def checked(validator: Any, value: Any, instance: Any, schema: Any) -> Any:
+        if instance is not None or schema.get("nullable") is not True:
+            yield from check(validator, value, instance, schema) or ()
+
+    return checked
+
+
+@cache
+def _schema_validator() -> type[Validator]:
+    """Draft 2020-12 validator that also understands OpenAPI's ``nullable: true``."""
+    return validators.extend(
+        Draft202012Validator,
+        {name: _nullable(check) for name, check in Draft202012Validator.VALIDATORS.items()},
+    )
+
+
 def _schema_target(schema: Mapping[str, Any]) -> FormTarget[Any]:
-    validator = Draft202012Validator(schema, format_checker=format_checker(lenient=False))
+    validator = _schema_validator()(schema, format_checker=format_checker(lenient=False))
 
     def validate(value: Any) -> Any:
         errors = sorted(validator.iter_errors(value), key=lambda e: list(e.absolute_path))
@@ -187,8 +209,9 @@ def _form_input(value: Any, dumped: Any, parents: tuple[Any, ...]) -> Any:  # no
     if _is_one_of(value, parents):  # reached again through an excluded field
         return dumped
     match value, dumped:
-        case ((SecretStr() | SecretBytes()), _):
-            return value.get_secret_value()
+        case ((SecretStr() | SecretBytes() | Secret()), _):
+            raw = value.get_secret_value()
+            return _form_input(raw, _dump(raw), (*parents, value))
         case RootModel(), _:
             return _form_input(getattr(value, "root", dumped), dumped, (*parents, value))
         case BaseModel(), _:
