@@ -1,9 +1,10 @@
 """The values of an instance, or a declared default, come back from an unchanged form."""
 
 import asyncio
+from collections import deque
 from dataclasses import dataclass
 from enum import Enum
-from typing import Annotated, Any
+from typing import Annotated, Any, TypedDict
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.input import create_pipe_input
@@ -132,3 +133,80 @@ def test_initial_values_are_json_like() -> None:
         "numbers": ["1j"],
         "other": {"userName": "u", "password": "p"},
     }
+
+
+class Connection(BaseModel):
+    name: str
+    client: Any = Field(None, exclude=True)
+
+
+class Connections(BaseModel):
+    main: Connection = Connection(name="main", client=object())
+    others: list[Connection] = []
+
+
+@FORMS
+async def test_excluded_objects_do_not_keep_the_form_from_opening(form: Any) -> None:
+    connections = Connections(others=[Connection(name="a", client=print)])
+    values = initial_values(connections)
+    assert values == {"main": {"name": "main"}, "others": [{"name": "a"}]}
+    result = await form(Connections, values)
+    assert (result.main.name, result.others[0].name) == ("main", "a")
+    assert (await form(Connections)).main.name == "main"  # the default
+
+
+class Tree(BaseModel):
+    name: str
+    children: list[Tree] = []
+    parent: Any = Field(None, exclude=True)
+    log: Any = Field(None, exclude=True)
+
+
+def test_excluded_links_back_and_streams_are_left_out() -> None:
+    log = iter(["a", "b"])
+    root = Tree(name="root", log=log)
+    root.children = [Tree(name="child", parent=root)]
+    child = {"name": "child", "children": [], "log": None}
+    assert initial_values(root) == {"name": "root", "children": [child], "parent": None}
+    assert list(log) == ["a", "b"]
+
+
+class Point(TypedDict):
+    x: Annotated[int, Field(alias="X")]
+
+
+@dataclass
+class Size:
+    width: Annotated[int, Field(alias="W")]
+
+
+class Frozen(BaseModel):
+    model_config = ConfigDict(frozen=True)
+
+    a: int = Field(0, validation_alias="aIn", serialization_alias="aOut")
+
+
+class Containers(BaseModel):
+    point: Point
+    size: Size | None = None
+    queue: deque[Frozen] = deque()
+
+
+@FORMS
+async def test_aliases_inside_other_types_are_kept(form: Any) -> None:
+    instance = Containers(point={"X": 5}, size=Size(5), queue=deque([Frozen(aIn=5)]))
+    values = initial_values(instance)
+    assert values == {"point": {"X": 5}, "size": {"W": 5}, "queue": [{"aIn": 5}]}
+    assert await form(Containers, values) == instance
+
+
+def test_a_set_of_models_becomes_a_list() -> None:
+    class Unique(BaseModel):
+        items: set[Frozen] = {Frozen(aIn=5)}
+
+    assert initial_values(Unique()) == {"items": [{"aIn": 5}]}
+    assert target_for(Unique).schema["properties"]["items"]["default"] == [{"aIn": 5}]
+
+
+def test_unset_fields_of_a_partial_instance_are_left_out() -> None:
+    assert initial_values(Record.model_construct(name="n")) == {"id": 0, "name": "n"}

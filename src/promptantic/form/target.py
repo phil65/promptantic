@@ -9,7 +9,8 @@ Python types with pydantic, which also turns the value into an instance.
 # on Python 3.15+ (PEP 810), a no-op before
 __lazy_modules__ = frozenset({"jsonschema"})
 
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+import contextlib
 import dataclasses
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, overload
@@ -26,6 +27,7 @@ from pydantic import (
     ValidationError,
 )
 from pydantic.json_schema import GenerateJsonSchema
+from pydantic_core import to_jsonable_python
 
 from promptantic.form.values import format_checker
 
@@ -120,53 +122,96 @@ def _issues_of(error: JsonSchemaValidationError) -> list[Issue]:
     return [Issue(path=path, message=error.message)]
 
 
-def unmask_secrets(value: Any) -> Any:  # noqa: PLR0911
+def unmask_secrets(value: Any) -> Any:
     """``value`` as form input, with ``SecretStr`` / ``SecretBytes`` as their real values.
 
-    Models and dataclasses become dicts, keyed like the properties of their JSON Schema.
-    What has neither inside is returned unchanged.
+    Everything is as pydantic dumps it, except for what is different in a form: secrets
+    are not masked, and models and dataclasses have the properties of their JSON Schema
+    (validation aliases, no computed fields, the fields excluded from output, too).
     """
-    match value:
-        case SecretStr() | SecretBytes():
+    return _form_input(value, _dump(value), ())
+
+
+_ANY: TypeAdapter[Any] = TypeAdapter(Any)
+
+
+def _dump(value: Any) -> Any:
+    try:
+        return _ANY.dump_python(value, by_alias=True, warnings=False)
+    except TypeError:  # a set of models: their dicts aren't hashable. The parts are dumped alone
+        return value
+
+
+def _form_input(value: Any, dumped: Any, parents: tuple[Any, ...]) -> Any:  # noqa: PLR0911
+    """What pydantic dumped for ``value``, with the parts replaced that a form needs otherwise."""
+    if _is_one_of(value, parents):  # reached again through an excluded field
+        return dumped
+    match value, dumped:
+        case ((SecretStr() | SecretBytes()), _):
             return value.get_secret_value()
-        case RootModel():
-            return unmask_secrets(value.root)
-        case BaseModel():
-            return _model_input(value)
-        case dict():
-            entries = {k: unmask_secrets(v) for k, v in value.items()}
-            return value if all(entries[k] is v for k, v in value.items()) else entries
-        case list() | tuple() | set() | frozenset():
-            items = [unmask_secrets(v) for v in value]
-            return value if all(a is b for a, b in zip(items, value, strict=True)) else items
-        case _ if dataclasses.is_dataclass(value) and not isinstance(value, type):
-            infos: Mapping[str, FieldInfo] = getattr(value, "__pydantic_fields__", {})
-            return {
-                _input_name(field.name, infos.get(field.name)): unmask_secrets(
-                    getattr(value, field.name)
-                )
-                for field in dataclasses.fields(value)
-                if field.init
+        case RootModel(), _:
+            return _form_input(getattr(value, "root", dumped), dumped, (*parents, value))
+        case BaseModel(), _:
+            infos = type(value).model_fields
+            by_alias = value.model_config.get("validate_by_alias", True)
+            keys = {
+                name: _input_name(name, info) if by_alias else name for name, info in infos.items()
             }
-        case _:
-            return value
+            keys |= {name: name for name in value.model_extra or {}}
+            return _fields_input(value, keys, _dumped_fields(infos, dumped), parents)
+        case _ if dataclasses.is_dataclass(value) and not isinstance(value, type):
+            infos = getattr(value, "__pydantic_fields__", {})
+            names = [field.name for field in dataclasses.fields(value)]
+            if not infos and isinstance(dumped, dict) and len(names) == len(dumped):
+                keys = dict(zip(names, dumped, strict=True))  # aliases in Annotated[...]
+                by_name = dict(zip(names, dumped.values(), strict=True))
+            else:
+                keys = {name: _input_name(name, infos.get(name)) for name in names}
+                by_name = _dumped_fields(infos, dumped)
+            keys = {f.name: keys[f.name] for f in dataclasses.fields(value) if f.init}
+            return _fields_input(value, keys, by_name, parents)
+        case dict(), dict() if len(value) == len(dumped):
+            items = zip(value.values(), dumped.items(), strict=True)
+            return {key: _form_input(v, d, parents) for v, (key, d) in items}
+        case [*_], [*_] if len(value) == len(dumped):
+            return [_form_input(v, d, parents) for v, d in zip(value, dumped, strict=True)]
+        case ((set() | frozenset()), _) if value is dumped:
+            return [_form_input(v, v, parents) for v in value]
+        case _:  # any other type, or one with an own serializer
+            return dumped if dumped is value else _form_input(dumped, dumped, parents)
 
 
-def _model_input(model: BaseModel) -> dict[str, Any]:
-    """The model's values as its validation takes them (``model_dump()`` is for output).
+def _is_one_of(value: Any, objects: tuple[Any, ...]) -> bool:
+    return any(value is obj for obj in objects)
 
-    Also has the fields excluded from output, and the extra ones.
-    """
-    dumped = model.model_dump(warnings=False)
-    by_alias = model.model_config.get("validate_by_alias", True)
+
+def _dumped_fields(infos: Mapping[str, FieldInfo], dumped: Any) -> dict[str, Any]:
+    """The dumped values by field name (the extra ones, too)."""
+    if not isinstance(dumped, dict):
+        return {}
+    names = {info.serialization_alias or name: name for name, info in infos.items()}
+    return {names.get(key, key): value for key, value in dumped.items()}
+
+
+def _fields_input(
+    instance: Any, keys: dict[str, str], dumped: dict[str, Any], parents: tuple[Any, ...]
+) -> dict[str, Any]:
+    """The fields of a model or dataclass that are set (``model_construct()`` may skip some)."""
+    parents = (*parents, instance)
     result: dict[str, Any] = {}
-    for name, info in type(model).model_fields.items():
-        value = getattr(model, name)
-        converted = unmask_secrets(value)
-        if converted is value and isinstance(dumped, dict):
-            converted = dumped.get(name, value)  # a type may need the field's own serializer
-        result[_input_name(name, info) if by_alias else name] = converted
-    return result | unmask_secrets(model.model_extra or {})
+    for name, key in keys.items():
+        try:
+            value = getattr(instance, name)
+        except AttributeError:
+            continue
+        if name in dumped:
+            result[key] = _form_input(value, dumped[name], parents)
+        elif not _is_one_of(value, parents) and not isinstance(value, Iterator):
+            # Excluded from output, often because it can't be dumped: a client, a callback, a
+            # link to the parent, a stream that reading would use up. It is left out here, too
+            with contextlib.suppress(Exception):
+                result[key] = to_jsonable_python(_form_input(value, _dump(value), parents))
+    return result
 
 
 def _input_name(name: str, info: FieldInfo | None) -> str:
