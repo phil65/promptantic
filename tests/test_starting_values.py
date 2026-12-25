@@ -3,8 +3,11 @@
 import asyncio
 from collections import deque
 from dataclasses import dataclass
+import datetime as dt
 from enum import Enum
 from typing import Annotated, Any, TypedDict
+import warnings
+from zoneinfo import ZoneInfo, available_timezones
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.input import create_pipe_input
@@ -16,6 +19,7 @@ from pydantic import (
     ConfigDict,
     Field,
     PlainSerializer,
+    SecretBytes,
     SecretStr,
 )
 from pydantic.alias_generators import to_camel
@@ -210,3 +214,86 @@ def test_a_set_of_models_becomes_a_list() -> None:
 
 def test_unset_fields_of_a_partial_instance_are_left_out() -> None:
     assert initial_values(Record.model_construct(name="n")) == {"id": 0, "name": "n"}
+
+
+class Job(BaseModel):
+    tz: ZoneInfo
+    zones: list[ZoneInfo] = []
+    timeout: dt.timedelta = dt.timedelta(minutes=1)
+    retries: int = 1
+
+    model_config = ConfigDict(ser_json_timedelta="float")
+
+
+@dataclass
+class Shift:
+    tz: ZoneInfo
+    hours: int = 8
+
+
+class Blob(BaseModel):
+    data: bytes
+    parts: list[bytes] = []
+
+    model_config = ConfigDict(ser_json_bytes="base64", val_json_bytes="base64")
+
+
+@FORMS
+@pytest.mark.skipif("Europe/Berlin" not in available_timezones(), reason="needs tzdata")
+async def test_types_that_are_text_in_json_only(form: Any) -> None:
+    """Pydantic leaves a ZoneInfo as it is, unless it's dumped for JSON."""
+    berlin, rome = ZoneInfo("Europe/Berlin"), ZoneInfo("Europe/Rome")
+    job = Job(tz=berlin, zones=[rome], timeout=dt.timedelta(hours=1), retries=5)
+
+    class Plan(BaseModel):
+        main: Job = job
+        others: list[Job] = [job]
+        shift: Shift = Shift(rome, hours=4)
+
+    assert initial_values(job) == {
+        "tz": "Europe/Berlin",
+        "zones": ["Europe/Rome"],
+        "timeout": "PT1H",  # not the number of the JSON dump
+        "retries": 5,
+    }
+    assert await form(Job, initial_values(job)) == job
+    plan = Plan(main=Job(tz=rome), others=[], shift=Shift(berlin))
+    assert await form(Plan, initial_values(plan)) == plan
+    with warnings.catch_warnings():
+        warnings.simplefilter("error")  # pydantic warns when it leaves out a default
+        assert await form(Plan) == Plan()
+
+
+@FORMS
+async def test_base64_bytes_are_kept(form: Any) -> None:
+    class Files(BaseModel):
+        blob: Blob = Blob.model_construct(data=b"abcd", parts=[b"\xff\x00"])
+
+    blob = Blob.model_construct(data=b"abcd", parts=[b"\xff\x00", b"efgh"])
+    assert await form(Blob, initial_values(blob)) == blob
+    assert (await form(Files)).blob == Files().blob
+
+
+@FORMS
+async def test_bytes_that_are_base64_in_output_only(form: Any) -> None:
+    """Without ``val_json_bytes``, the base64 text would be taken for the bytes."""
+
+    class Download(BaseModel):
+        data: bytes
+        parts: list[bytes] = []
+
+        model_config = ConfigDict(ser_json_bytes="base64")
+
+    download = Download(data=b"abcd", parts=[b"efgh"])
+    assert await form(Download, initial_values(download)) == download
+
+
+def test_secret_bytes_are_not_masked() -> None:
+    """The JSON dump has only their mask."""
+
+    class Keys(BaseModel):
+        key: SecretBytes
+        more: set[SecretBytes]
+
+    keys = Keys(key=SecretBytes(b"abc"), more={SecretBytes(b"def")})
+    assert initial_values(keys) == {"key": "abc", "more": ["def"]}

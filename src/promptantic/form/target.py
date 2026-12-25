@@ -238,6 +238,7 @@ def _fields_input(
 ) -> dict[str, Any]:
     """The fields of a model or dataclass that are set (``model_construct()`` may skip some)."""
     parents = (*parents, instance)
+    bytes_differ = _reads_own_bytes(instance)
     result: dict[str, Any] = {}
     for name, key in keys.items():
         try:
@@ -246,12 +247,55 @@ def _fields_input(
             continue
         if name in dumped:
             result[key] = _form_input(value, dumped[name], parents)
+            if not _is_plain(result[key], bytes_differ=bytes_differ):
+                text = _form_input(value, _json_field(instance, name, dumped[name]), parents)
+                if "**********" not in str(text):  # a masked secret (in a set)
+                    result[key] = text
         elif not _is_one_of(value, parents) and not isinstance(value, Iterator):
             # Excluded from output, often because it can't be dumped: a client, a callback, a
             # link to the parent, a stream that reading would use up. It is left out here, too
             with contextlib.suppress(Exception):
                 result[key] = to_jsonable_python(_form_input(value, _dump(value), parents))
     return result
+
+
+def _is_plain(value: Any, *, bytes_differ: bool) -> bool:
+    """Whether ``value`` becomes the same JSON, no matter which field it's from."""
+    match value:
+        case bytes():  # the config of the model can say base64
+            return not bytes_differ
+        case dict():
+            parts = [part for item in value.items() for part in item]
+            return all(_is_plain(part, bytes_differ=bytes_differ) for part in parts)
+        case list() | tuple() | set() | frozenset():
+            return all(_is_plain(part, bytes_differ=bytes_differ) for part in value)
+    try:
+        to_jsonable_python(value)
+    except ValueError, TypeError:  # e.g. a ZoneInfo, which its field turns into text
+        return False
+    return True
+
+
+def _reads_own_bytes(instance: Any) -> bool:
+    """Whether bytes are read from JSON as they are written (``ser_json_bytes`` can be alone)."""
+    model = type(instance)
+    config = getattr(model, "model_config", None) or getattr(model, "__pydantic_config__", {})
+    return config.get("ser_json_bytes", "utf8") == config.get("val_json_bytes", "utf8")
+
+
+def _json_field(instance: Any, name: str, dumped: Any) -> Any:
+    """The field as it's dumped for JSON, ``dumped`` if it can't be.
+
+    Not used for all fields: some values are meant for output only then (a ``timedelta`` with
+    ``ser_json_timedelta="float"``, a serializer with ``when_used="json"``).
+    """
+    try:
+        adapter = TypeAdapter(type(instance))
+        fields = adapter.dump_python(instance, mode="json", include={name}, warnings=False)
+        [value] = fields.values()
+    except Exception:  # noqa: BLE001
+        return dumped
+    return value
 
 
 def _input_name(name: str, info: FieldInfo | None) -> str:
