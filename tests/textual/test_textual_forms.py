@@ -3,9 +3,10 @@ from decimal import Decimal
 from functools import partialmethod
 from typing import TYPE_CHECKING, Annotated, Any, Literal, TypedDict, cast
 
-from pydantic import BaseModel, Field, create_model, field_validator
+from pydantic import BaseModel, Field, SecretStr, create_model, field_validator
 import pytest
 from textual.app import App
+from textual.events import Paste
 from textual.widgets import Button, Collapsible, Input, Select, Static, Switch
 
 from promptantic import PromptanticError
@@ -661,3 +662,34 @@ async def test_decimal_input_does_not_round_through_float() -> None:
         await pilot.pause()
     assert app.return_value == Price(amount=Decimal("12345678901234567890.12"))
     assert str(app.return_value.amount) == "12345678901234567890.12"
+
+
+async def test_all_lines_of_a_pasted_text_are_kept() -> None:
+    class Note(BaseModel):
+        text: str
+        key: SecretStr
+        number: int
+        data: Any
+
+    pasted = {
+        "text": "first\r\nsecond\r\rthird\r\n",
+        "key": "-----BEGIN KEY-----\nabc\n-----END KEY-----\n",
+        "number": "5\n",
+        "data": '{\n"a": 1\n}\n',
+    }
+    app = FormApp(target_for(Note))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        for field, text in zip(inputs(app), pasted.values(), strict=True):
+            field.focus()
+            await pilot.pause()
+            field.post_message(Paste(text))
+            await pilot.pause()
+        shown = inputs(app)[0].render_line(0).text
+        app.action_submit()
+        await pilot.pause()
+    assert "first↵second↵↵third" in shown
+    note = app.return_value
+    assert note.text == "first\nsecond\n\nthird"
+    assert note.key.get_secret_value() == "-----BEGIN KEY-----\nabc\n-----END KEY-----"
+    assert (note.number, note.data) == (5, {"a": 1})

@@ -9,7 +9,9 @@ from enum import Enum
 import math
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
+from rich.highlighter import Highlighter
 from textual.containers import Horizontal, Vertical
+from textual.events import Paste  # noqa: TC002  # Textual reads the signatures of handlers
 from textual.widget import Widget
 from textual.widgets import Button, Collapsible, Input, Label, Select, SelectionList, Static, Switch
 
@@ -38,6 +40,7 @@ from promptantic.form import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from rich.text import Text
     from textual.app import ComposeResult
 
     from promptantic.form import FormNode
@@ -202,6 +205,28 @@ def _hint(node: FormNode) -> str:
             return ""
 
 
+class _ShowLineBreaks(Highlighter):
+    """An input has one line: line breaks in its value are shown as a character."""
+
+    def highlight(self, text: Text) -> None:
+        text.plain = text.plain.replace("\n", "↵")
+
+
+class _Input(Input):
+    """An input that keeps all lines of a pasted text (Textual's keeps the first one)."""
+
+    def __init__(self, value: str, *, is_json: bool = False, **kwargs: Any) -> None:
+        super().__init__(value, highlighter=_ShowLineBreaks(), compact=True, **kwargs)
+        self.is_json = is_json
+
+    def _on_paste(self, event: Paste) -> None:
+        event.stop()
+        event.prevent_default()
+        # without the end of the last line, which is often copied, too
+        text = event.text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+        self.replace(text.replace("\n", " ") if self.is_json else text, *self.selection)
+
+
 class TextEditor(Editor):
     """Typed input: text, numbers, or free JSON."""
 
@@ -213,12 +238,13 @@ class TextEditor(Editor):
         input_type = "text"
         if isinstance(node, NumberNode):
             input_type = "integer" if node.integer else "number"
-        yield Input(
-            value=self._initial_text,
+        yield _Input(
+            self._initial_text,
+            is_json=isinstance(node, AnyNode)
+            or (isinstance(node, StringNode) and node.content_media_type == "application/json"),
             placeholder=_hint(node),
             password=isinstance(node, StringNode) and node.secret,
             type=input_type,
-            compact=True,
         )
         yield self.errors_widget()
 
@@ -462,7 +488,7 @@ class MapEditor(Editor):
         editor = make_editor(value_node, (*self.path, key), value, self._register)
         editor.add_class("pa-entry")
         return _Row(
-            Input(value=key, placeholder="key", classes="pa-key", compact=True),
+            _Input(key, placeholder="key", classes="pa-key"),
             editor,
             Button("✕", classes="pa-remove", compact=True),
         )
