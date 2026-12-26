@@ -17,6 +17,7 @@ from pydantic import (
     AliasChoices,
     AliasPath,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
     Json,
@@ -25,6 +26,9 @@ from pydantic import (
     Secret,
     SecretBytes,
     SecretStr,
+    WithJsonSchema,
+    field_serializer,
+    model_serializer,
 )
 from pydantic.alias_generators import to_camel
 import pytest
@@ -536,3 +540,65 @@ def test_errors_next_to_an_enum_tag() -> None:
     with pytest.raises(FormValidationError) as caught:
         target_for(Payment).validate(value)
     assert [issue.path for issue in caught.value.issues] == [("tagged", "cash", "amount")]
+
+
+def _join(value: list[str]) -> str:
+    return ",".join(value)
+
+
+def _split(value: Any) -> Any:
+    return value.split("+") if isinstance(value, str) else value
+
+
+class Report(BaseModel):
+    tags: list[str]
+    labels: Annotated[list[str], PlainSerializer(_join)]
+    text_tags: Annotated[
+        tuple[str, ...],
+        BeforeValidator(_split),
+        PlainSerializer("+".join),
+        WithJsonSchema({"type": "string"}),
+    ]
+    day: dt.date
+    seconds: float
+    token: SecretStr
+    rate: Rate = Rate.LOW
+
+    @field_serializer("tags")
+    def _tags(self, value: list[str]) -> str:
+        return ",".join(value)
+
+    @field_serializer("day")
+    def _day(self, value: dt.date) -> str:
+        return value.strftime("%d/%m/%Y")
+
+    @field_serializer("seconds")
+    def _seconds(self, value: float) -> int:
+        return round(value)
+
+
+class Summary(BaseModel):
+    count: int = 1
+
+    @model_serializer
+    def _all(self) -> dict[str, str]:
+        return {"count": f"{self.count} items"}
+
+
+@FORMS
+async def test_serializers_do_not_change_the_value(form: Any) -> None:
+    class Folder(BaseModel):
+        report: Report
+        summaries: list[Summary]
+
+    report = Report(
+        tags=["a", "b"],
+        labels=["c", "d"],
+        text_tags=("e", "f"),
+        day=dt.date(2026, 2, 3),
+        seconds=1.4,
+        token=SecretStr("real"),
+    )
+    folder = Folder(report=report, summaries=[Summary(count=4)])
+    assert initial_values(folder)["report"]["text_tags"] == "e+f"  # the field is a text
+    assert await form(Folder, initial_values(folder)) == folder

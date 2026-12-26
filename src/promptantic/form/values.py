@@ -130,6 +130,11 @@ def variant_index(node: UnionNode, value: Any) -> int | None:
     return min(fitting, key=lambda i: _mismatches(variants[i].node, value), default=0)
 
 
+def best_fit(node: FormNode, values: list[Any]) -> Any:
+    """The one of ``values`` that is closest to what ``node`` describes (the first of equals)."""
+    return min(values, key=lambda value: _mismatches(node, value))
+
+
 type _Mismatches = tuple[int, int, int, int]
 """Values of another kind, keys that aren't allowed, broken constraints (or missing keys),
 and keys that are allowed but not declared: from most to least telling."""

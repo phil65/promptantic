@@ -17,18 +17,21 @@ from enum import Enum
 from functools import cache
 import json
 from typing import TYPE_CHECKING, Any, ClassVar, overload
+import warnings
 
 from jsonschema import Draft7Validator, Draft202012Validator, validators
 from pydantic import (
     AliasChoices,
     AliasPath,
     BaseModel,
+    PlainSerializer,
     RootModel,
     Secret,
     SecretBytes,
     SecretStr,
     TypeAdapter,
     ValidationError,
+    WrapSerializer,
 )
 from pydantic.json_schema import GenerateJsonSchema
 from pydantic_core import SchemaValidator, to_jsonable_python
@@ -43,7 +46,7 @@ from promptantic.form.nodes import (
     TupleNode,
     UnionNode,
 )
-from promptantic.form.values import format_checker, variant_index
+from promptantic.form.values import best_fit, format_checker, variant_index
 
 
 if TYPE_CHECKING:
@@ -327,6 +330,7 @@ def _fields_input(
     """The fields of a model or dataclass that are set (``model_construct()`` may skip some)."""
     parents = (*parents, instance)
     bytes_differ = _reads_own_bytes(instance)
+    serialized = _own_serializers(instance)
     result: dict[str, Any] = {}
     for name, key in keys.items():
         try:
@@ -339,12 +343,52 @@ def _fields_input(
                 text = _form_input(value, _json_field(instance, name, dumped[name]), parents)
                 if "**********" not in str(text):  # a masked secret (in a set)
                     result[key] = text
+            if name in serialized and not _is_one_of(value, parents):
+                with contextlib.suppress(Exception):  # e.g. it can't be dumped otherwise
+                    own = _form_input(value, _dump(value), parents)
+                    if _is_plain(own, bytes_differ=bytes_differ):
+                        candidates = [own, result[key], dumped[name]]
+                        result[key] = _unserialized(instance, key, candidates)
         elif not _is_one_of(value, parents) and not isinstance(value, Iterator):
             # Excluded from output, often because it can't be dumped: a client, a callback, a
             # link to the parent, a stream that reading would use up. It is left out here, too
             with contextlib.suppress(Exception):
                 result[key] = to_jsonable_python(_form_input(value, _dump(value), parents))
     return result
+
+
+def _own_serializers(instance: Any) -> set[str]:
+    """The fields whose output is made by the user's code (``field_serializer`` etc.)."""
+    model = type(instance)
+    infos = getattr(model, "__pydantic_fields__", {})
+    names = {
+        name
+        for name, info in infos.items()
+        if any(isinstance(item, PlainSerializer | WrapSerializer) for item in info.metadata)
+    }
+    if decorators := getattr(model, "__pydantic_decorators__", None):
+        for serializer in decorators.field_serializers.values():
+            names |= set(serializer.info.fields)
+        if decorators.model_serializers:
+            names.add("*")
+    return set(infos) if "*" in names else names
+
+
+def _unserialized(instance: Any, key: str, values: list[Any]) -> Any:
+    """The field's value itself (the first), unless the output of its serializer fits better.
+
+    A serializer's output isn't input in general: it may be rounded, or a list as one text.
+    """
+    values = [_jsonable(value) for value in values]
+    if all(value == values[0] for value in values):
+        return values[0]
+    with warnings.catch_warnings():  # about defaults: the form's own schema has them, too
+        warnings.simplefilter("ignore")
+        schema, _ = _form_schema(TypeAdapter(type(instance)))
+    node = build_form(schema)
+    fields = node.properties if isinstance(node, ObjectNode) else ()
+    [field] = [prop.node for prop in fields if prop.name == key]
+    return best_fit(field, values)
 
 
 def _is_plain(value: Any, *, bytes_differ: bool) -> bool:
@@ -470,6 +514,15 @@ class _UnmaskedDefaults(GenerateJsonSchema):
         return json_schema
 
 
+def _form_schema(adapter: TypeAdapter[Any]) -> tuple[JsonSchemaValue, list[Any]]:
+    """The JSON Schema for a form, and the objects its ``x-members`` are the numbers of."""
+
+    class Generator(_UnmaskedDefaults):
+        members: ClassVar[list[Any]] = []
+
+    return adapter.json_schema(schema_generator=Generator), Generator.members
+
+
 def _with_members(node: FormNode, value: Any, members: list[Any]) -> Any:
     """``value`` with the Python objects (``members``) for the JSON values of choices."""
     match node, value:
@@ -531,9 +584,5 @@ def _type_target(target: type[Any]) -> FormTarget[Any]:
         ]
         raise FormValidationError(issues) from problem
 
-    class Generator(_UnmaskedDefaults):
-        members: ClassVar[list[Any]] = []
-
-    members = Generator.members
-    schema = adapter.json_schema(schema_generator=Generator)
+    schema, members = _form_schema(adapter)
     return FormTarget(schema=schema, validate_value=validate)
