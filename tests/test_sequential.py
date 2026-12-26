@@ -6,7 +6,15 @@ from typing import Annotated, Any, Literal
 from prompt_toolkit import PromptSession
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, create_model, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    create_model,
+    field_validator,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 import pytest
 
@@ -473,3 +481,27 @@ async def test_text_at_a_yes_no_question_is_not_a_no() -> None:
     # a typo doesn't remove what is there
     result, _ = await run(Contact, "\n\nyep\n\x15\n\n\n", initial=result.model_dump())
     assert result.address == Address(street="Main St 1", city="Rome")
+
+
+async def test_validators_do_not_change_what_was_entered() -> None:
+    class Price(BaseModel):
+        cents: int
+        quantity: int
+
+        @model_validator(mode="before")
+        @classmethod
+        def _from_euros(cls, data: Any) -> Any:
+            data["cents"] *= 100
+            return data
+
+        @field_validator("quantity")
+        @classmethod
+        def _some(cls, value: int) -> int:
+            if value < 1:
+                raise ValueError("at least 1")
+            return value
+
+    # the first round fails, the second one starts with 5 again
+    result, lines = await run(Price, "5\n0\n\n2\n")
+    assert "Please fix:" in lines
+    assert result == Price.model_construct(cents=500, quantity=2)

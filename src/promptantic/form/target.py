@@ -551,6 +551,19 @@ def _with_members(node: FormNode, value: Any, members: list[Any]) -> Any:
     return value
 
 
+def _copied(value: Any) -> Any:
+    """``value`` with new dicts and lists: validators may change the ones they get.
+
+    A form that is asked again starts from what the user entered.
+    """
+    match value:
+        case dict():
+            return {key: _copied(part) for key, part in value.items()}
+        case list():
+            return [_copied(part) for part in value]
+    return value
+
+
 def _type_target(target: type[Any]) -> FormTarget[Any]:
     adapter: TypeAdapter[Any] = TypeAdapter(target)
 
@@ -560,7 +573,7 @@ def _type_target(target: type[Any]) -> FormTarget[Any]:
         except TypeError, ValueError:  # the starting values had other objects
             text = None
         try:
-            return adapter.validate_python(value)
+            return adapter.validate_python(_copied(value))
         except ValidationError as exc:
             problem = exc
         if text is not None:
@@ -572,7 +585,9 @@ def _type_target(target: type[Any]) -> FormTarget[Any]:
                 problem = exc
         if members:
             try:
-                return adapter.validate_python(_with_members(build_form(schema), value, members))
+                return adapter.validate_python(
+                    _with_members(build_form(schema), _copied(value), members)
+                )
             except ValidationError as exc:
                 if exc.error_count() <= problem.error_count():  # without those about members
                     problem = exc
