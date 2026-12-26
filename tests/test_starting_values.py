@@ -2,6 +2,7 @@
 
 import asyncio
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 import datetime as dt
 from decimal import Decimal
@@ -31,6 +32,8 @@ from pydantic import (
     model_serializer,
 )
 from pydantic.alias_generators import to_camel
+from pydantic.dataclasses import dataclass as pydantic_dataclass
+from pydantic.errors import PydanticInvalidForJsonSchema
 import pytest
 
 from promptantic import SKIP_PROMPT_KEY
@@ -602,3 +605,28 @@ async def test_serializers_do_not_change_the_value(form: Any) -> None:
     folder = Folder(report=report, summaries=[Summary(count=4)])
     assert initial_values(folder)["report"]["text_tags"] == "e+f"  # the field is a text
     assert await form(Folder, initial_values(folder)) == folder
+
+
+@FORMS
+async def test_a_field_that_is_not_asked_can_have_any_type(form: Any) -> None:
+    @pydantic_dataclass
+    class Hook:
+        on_done: Callable[[], Any] = Field(default=print, json_schema_extra={SKIP_PROMPT_KEY: True})
+
+    class Task(BaseModel):
+        name: str = "x"
+        callback: Callable[[], Any] = Field(default=print, json_schema_extra={"readOnly": True})
+        hook: Hook = Field(default_factory=Hook)
+
+    assert await form(Task) == Task()
+    edited = Task(name="y", callback=repr, hook=Hook(max))
+    assert await form(Task, edited) == edited
+    assert await form(Task, initial_values(edited)) == edited
+
+
+def test_a_field_that_is_asked_needs_a_json_schema() -> None:
+    class Task(BaseModel):
+        callback: Callable[[], Any] = print
+
+    with pytest.raises(PydanticInvalidForJsonSchema):
+        target_for(Task)

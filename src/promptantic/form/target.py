@@ -33,6 +33,7 @@ from pydantic import (
     ValidationError,
     WrapSerializer,
 )
+from pydantic.errors import PydanticInvalidForJsonSchema
 from pydantic.json_schema import GenerateJsonSchema
 from pydantic_core import SchemaValidator, to_jsonable_python
 
@@ -250,13 +251,13 @@ def starting_value(initial: Any) -> Any | Unset:
         return UNSET
     if isinstance(initial, Mapping):
         try:
-            return _jsonable(unmask_secrets(dict(initial)))
+            return jsonable(unmask_secrets(dict(initial)))
         except Exception:  # noqa: BLE001  # e.g. a serializer that fails
             return dict(initial)
-    return to_jsonable_python(unmask_secrets(initial))
+    return jsonable(unmask_secrets(initial))
 
 
-def _jsonable(value: Any) -> Any:
+def jsonable(value: Any) -> Any:
     """``value`` as JSON-like data, with the parts as they are that have no such form.
 
     A field that isn't asked for keeps them (a callback, a client).
@@ -266,9 +267,9 @@ def _jsonable(value: Any) -> Any:
     except ValueError, TypeError:
         match value:
             case dict():
-                return {key: _jsonable(part) for key, part in value.items()}
+                return {key: jsonable(part) for key, part in value.items()}
             case list() | tuple():
-                return [_jsonable(part) for part in value]
+                return [jsonable(part) for part in value]
         return value
 
 
@@ -379,7 +380,7 @@ def _unserialized(instance: Any, key: str, values: list[Any]) -> Any:
 
     A serializer's output isn't input in general: it may be rounded, or a list as one text.
     """
-    values = [_jsonable(value) for value in values]
+    values = [jsonable(value) for value in values]
     if all(value == values[0] for value in values):
         return values[0]
     with warnings.catch_warnings():  # about defaults: the form's own schema has them, too
@@ -442,6 +443,18 @@ def _input_name(name: str, info: FieldInfo | None) -> str:
     return name
 
 
+def _unless_skipped[T: Mapping[str, Any]](
+    field: T, json_schema: Callable[[T], JsonSchemaValue]
+) -> JsonSchemaValue:
+    try:
+        return json_schema(field)
+    except PydanticInvalidForJsonSchema:
+        extra = field.get("metadata", {}).get("pydantic_js_extra")
+        if not isinstance(extra, dict) or not (extra.get("skip_prompt") or extra.get("readOnly")):
+            raise
+        return {}
+
+
 class _UnmaskedDefaults(GenerateJsonSchema):
     """JSON Schema tailored for interactive forms on Python types.
 
@@ -453,9 +466,16 @@ class _UnmaskedDefaults(GenerateJsonSchema):
       so lists of choices keep order and duplicates instead of becoming a multi-select set.
     * Numbers the values that pydantic doesn't read from JSON (``x-members``): enum members
       with a ``Decimal`` or a date, ``Literal[Kind.X]``. They are collected in ``members``.
+    * Accepts fields without a JSON Schema (a callback) if they aren't asked for.
     """
 
     members: ClassVar[list[Any]]  # one list per target: set by a subclass
+
+    def model_field_schema(self, schema: core_schema.ModelField) -> JsonSchemaValue:
+        return _unless_skipped(schema, super().model_field_schema)
+
+    def dataclass_field_schema(self, schema: core_schema.DataclassField) -> JsonSchemaValue:
+        return _unless_skipped(schema, super().dataclass_field_schema)
 
     def enum_schema(self, schema: core_schema.EnumSchema) -> JsonSchemaValue:
         return self._with_members(super().enum_schema(schema), schema, schema["members"])
