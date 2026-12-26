@@ -30,7 +30,7 @@ from pydantic.alias_generators import to_camel
 import pytest
 
 from promptantic import SKIP_PROMPT_KEY
-from promptantic.form import FormValidationError, build_form, target_for
+from promptantic.form import FormValidationError, build_form, starting_value, target_for
 from promptantic.generator import initial_values
 from promptantic.sequential import fill_sequential
 
@@ -443,3 +443,38 @@ async def test_tuples_of_older_drafts(form: Any) -> None:
     items["additionalItems"] = False
     with pytest.raises(FormValidationError, match="cmd: Items that aren't allowed"):
         target_for(schema).validate({"cmd": ["resize", 80]})
+
+
+class Priority(Enum):
+    LOW = 1
+    HIGH = 2
+
+
+class Account(BaseModel):
+    password: SecretStr
+    color: Color = Color.RED
+    priorities: set[Priority] = set()
+    raw: bytes = b"x"
+    size: tuple[int, ...] = ()
+    parts: dict[str, Part] = {}
+
+
+@FORMS
+async def test_starting_values_from_model_dump(form: Any) -> None:
+    account = Account(
+        password=SecretStr("real"),
+        color=Color.BLUE,
+        priorities={Priority.HIGH},
+        raw=b"ab",
+        size=(1, 2),
+        parts={"a": Part(part_no=4)},
+    )
+    assert await form(Account, account.model_dump(by_alias=True)) == account
+    assert await form(Account, dict(account)) == account
+
+
+def test_starting_values_without_a_json_form_are_kept() -> None:
+    client = object()
+    values = {"client": client, "nested": [{"color": Color.RED, "client": client}]}
+    expected = {"client": client, "nested": [{"color": "red", "client": client}]}
+    assert starting_value(values) == expected
