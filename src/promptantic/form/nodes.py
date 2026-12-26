@@ -114,6 +114,8 @@ class Choice:
 
     value: Any
     label: str
+    member: int | None = None
+    """Number of the Python object that ``value`` stands for (``x-members`` in the schema)."""
 
 
 @dataclass(frozen=True)

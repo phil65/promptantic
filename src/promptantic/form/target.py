@@ -13,9 +13,10 @@ from collections.abc import Iterator, Mapping
 import contextlib
 import dataclasses
 from dataclasses import dataclass
+from enum import Enum
 from functools import cache
 import json
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, Any, ClassVar, overload
 
 from jsonschema import Draft7Validator, Draft202012Validator, validators
 from pydantic import (
@@ -30,18 +31,19 @@ from pydantic import (
     ValidationError,
 )
 from pydantic.json_schema import GenerateJsonSchema
-from pydantic_core import to_jsonable_python
+from pydantic_core import SchemaValidator, to_jsonable_python
 
 from promptantic.form.build import build_form
 from promptantic.form.nodes import (
     UNSET,
     ArrayNode,
+    ChoiceNode,
     ObjectNode,
     StringNode,
     TupleNode,
     UnionNode,
 )
-from promptantic.form.values import format_checker
+from promptantic.form.values import format_checker, variant_index
 
 
 if TYPE_CHECKING:
@@ -405,7 +407,33 @@ class _UnmaskedDefaults(GenerateJsonSchema):
       (``x-filled-in``), so a form doesn't silently bring back a value the user removed.
     * Marks ordered sequences (``list[...]``, ``tuple[T, ...]``, ...) with ``uniqueItems: false``
       so lists of choices keep order and duplicates instead of becoming a multi-select set.
+    * Numbers the values that pydantic doesn't read from JSON (``x-members``): enum members
+      with a ``Decimal`` or a date, ``Literal[Kind.X]``. They are collected in ``members``.
     """
+
+    members: ClassVar[list[Any]]  # one list per target: set by a subclass
+
+    def enum_schema(self, schema: core_schema.EnumSchema) -> JsonSchemaValue:
+        return self._with_members(super().enum_schema(schema), schema, schema["members"])
+
+    def literal_schema(self, schema: core_schema.LiteralSchema) -> JsonSchemaValue:
+        return self._with_members(super().literal_schema(schema), schema, schema["expected"])
+
+    def _with_members(
+        self, json_schema: JsonSchemaValue, schema: core_schema.CoreSchema, members: list[Any]
+    ) -> JsonSchemaValue:
+        raw = [member.value if isinstance(member, Enum) else member for member in members]
+        accepts = SchemaValidator(schema).isinstance_python
+        if all(accepts(to_jsonable_python(value)) for value in raw):
+            return json_schema
+        return {**json_schema, "x-members": [self._number(member) for member in members]}
+
+    def _number(self, member: Any) -> int:
+        for i, known in enumerate(self.members):
+            if known is member:
+                return i
+        self.members.append(member)
+        return len(self.members) - 1
 
     def encode_default(self, dft: Any) -> Any:
         return super().encode_default(unmask_secrets(dft))
@@ -442,6 +470,34 @@ class _UnmaskedDefaults(GenerateJsonSchema):
         return json_schema
 
 
+def _with_members(node: FormNode, value: Any, members: list[Any]) -> Any:
+    """``value`` with the Python objects (``members``) for the JSON values of choices."""
+    match node, value:
+        case ChoiceNode(), _:
+            for choice in node.choices:
+                if choice.value == value and choice.member is not None:
+                    return members[choice.member]
+        case ArrayNode(), list():
+            return [_with_members(node.items, item, members) for item in value]
+        case TupleNode(), list():
+            rest = [] if node.rest is None else [node.rest] * len(value)
+            parts = [*node.positions, *rest][: len(value)]
+            items = [_with_members(p, v, members) for p, v in zip(parts, value, strict=False)]
+            return items + value[len(items) :]
+        case ObjectNode(), dict():
+            declared = {prop.name: prop.node for prop in node.properties}
+            return {
+                key: item if part is None else _with_members(part, item, members)
+                for key, item in value.items()
+                for part in [declared.get(key, node.additional)]
+            }
+        case UnionNode(), _:
+            index = variant_index(node, value)
+            if index is not None:
+                return _with_members(node.variants[index].node, value, members)
+    return value
+
+
 def _type_target(target: type[Any]) -> FormTarget[Any]:
     adapter: TypeAdapter[Any] = TypeAdapter(target)
 
@@ -451,19 +507,33 @@ def _type_target(target: type[Any]) -> FormTarget[Any]:
         except TypeError, ValueError:  # the starting values had other objects
             text = None
         try:
-            try:
-                return adapter.validate_python(value)
-            except ValidationError:
-                if text is None:
-                    raise
-                # The form's value is JSON-like: strict types take dates as text, tuples as
-                # lists, ... from JSON only
-                return adapter.validate_json(text)
+            return adapter.validate_python(value)
         except ValidationError as exc:
-            issues = [
-                Issue(path=tuple(error["loc"]), message=error["msg"]) for error in exc.errors()
-            ]
-            raise FormValidationError(issues) from exc
+            problem = exc
+        if text is not None:
+            # The form's value is JSON-like: strict types take dates as text, tuples as
+            # lists, ... from JSON only
+            try:
+                return adapter.validate_json(text)
+            except ValidationError as exc:
+                problem = exc
+        if members:
+            try:
+                return adapter.validate_python(_with_members(build_form(schema), value, members))
+            except ValidationError as exc:
+                if exc.error_count() <= problem.error_count():  # without those about members
+                    problem = exc
+        # a union's variant is named by its tag: "card" in the form, not <Kind.CARD: 'card'>
+        tags = {repr(m): to_jsonable_python(m.value) for m in members if isinstance(m, Enum)}
+        issues = [
+            Issue(path=tuple(tags.get(part, part) for part in error["loc"]), message=error["msg"])
+            for error in problem.errors()
+        ]
+        raise FormValidationError(issues) from problem
 
-    schema = adapter.json_schema(schema_generator=_UnmaskedDefaults)
+    class Generator(_UnmaskedDefaults):
+        members: ClassVar[list[Any]] = []
+
+    members = Generator.members
+    schema = adapter.json_schema(schema_generator=Generator)
     return FormTarget(schema=schema, validate_value=validate)

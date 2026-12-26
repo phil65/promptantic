@@ -478,3 +478,61 @@ def test_starting_values_without_a_json_form_are_kept() -> None:
     values = {"client": client, "nested": [{"color": Color.RED, "client": client}]}
     expected = {"client": client, "nested": [{"color": "red", "client": client}]}
     assert starting_value(values) == expected
+
+
+class Rate(Enum):
+    LOW = Decimal("0.07")
+    STANDARD = Decimal("0.19")
+
+
+class Holiday(Enum):
+    NEW_YEAR = dt.date(2027, 1, 1)
+    CHRISTMAS = dt.date(2026, 12, 25)
+
+
+class Corner(Enum):
+    LEFT = (0, 1)
+    RIGHT = (1, 1)
+
+
+class Kind(Enum):
+    CARD = "card"
+    CASH = "cash"
+
+
+class Card(BaseModel):
+    kind: Literal[Kind.CARD] = Kind.CARD
+    number: str = "1"
+
+
+class Cash(BaseModel):
+    kind: Literal[Kind.CASH] = Kind.CASH
+    amount: Annotated[int, Field(ge=1)] = 2
+
+
+class Payment(BaseModel):
+    tagged: Annotated[Card | Cash, Field(discriminator="kind")] = Cash()
+    untagged: Card | Cash = Cash()
+    kind: Literal[Kind.CARD] | Literal[Kind.CASH] | None = Kind.CASH  # noqa: PYI030
+    rate: Rate = Rate.STANDARD
+    rates: list[Rate] = [Rate.LOW, Rate.LOW]
+    by_kind: dict[Kind, Rate] = {Kind.CARD: Rate.LOW}
+    pair: tuple[Rate, Corner] = (Rate.LOW, Corner.RIGHT)
+    corners: tuple[Corner, ...] = (Corner.RIGHT, Corner.LEFT)
+    holidays: set[Holiday] = {Holiday.CHRISTMAS}
+    mode: Literal[b"r", b"w"] = b"w"
+
+
+@FORMS
+async def test_choices_of_values_that_json_does_not_have(form: Any) -> None:
+    assert await form(Payment) == Payment()
+    edited = Payment(tagged=Card(number="5"), kind=None, rate=Rate.LOW, holidays=set())
+    assert await form(Payment, edited) == edited
+    assert await form(Rate, Rate.STANDARD) == Rate.STANDARD
+
+
+def test_errors_next_to_an_enum_tag() -> None:
+    value = {"tagged": {"kind": "cash", "amount": 0}, "rate": "0.07"}
+    with pytest.raises(FormValidationError) as caught:
+        target_for(Payment).validate(value)
+    assert [issue.path for issue in caught.value.issues] == [("tagged", "cash", "amount")]

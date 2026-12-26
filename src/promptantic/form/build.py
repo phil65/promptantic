@@ -102,6 +102,12 @@ def _meta(schema: Mapping[str, Any]) -> Meta:
     )
 
 
+def _members(schema: Mapping[str, Any], count: int) -> list[int | None]:
+    """The numbers of the Python objects behind ``enum`` / ``const`` (see :class:`Choice`)."""
+    members = schema.get("x-members")
+    return members if isinstance(members, list) and len(members) == count else [None] * count
+
+
 def _label(value: Any) -> str:
     return value if isinstance(value, str) else repr(value)
 
@@ -118,9 +124,8 @@ def _node_from(s: dict[str, Any], resolver: Resolver[Any]) -> FormNode:  # noqa:
     if "const" in s:
         if s["const"] is None:
             return NullNode(meta=meta)
-        return ChoiceNode(
-            meta=meta, nullable=nullable, choices=(Choice(s["const"], _label(s["const"])),)
-        )
+        choice = Choice(s["const"], _label(s["const"]), *_members(s, 1))
+        return ChoiceNode(meta=meta, nullable=nullable, choices=(choice,))
 
     if isinstance(enum := s.get("enum"), list):
         values = [value for value in enum if value is not None]
@@ -134,7 +139,11 @@ def _node_from(s: dict[str, Any], resolver: Resolver[Any]) -> FormNode:  # noqa:
         return ChoiceNode(
             meta=meta,
             nullable=nullable or len(values) < len(enum),
-            choices=tuple(Choice(value, label_of[repr(value)]) for value in values),
+            choices=tuple(
+                Choice(value, label_of[repr(value)], member)
+                for value, member in zip(enum, _members(s, len(enum)), strict=True)
+                if value is not None
+            ),
         )
 
     for keyword in ("oneOf", "anyOf"):
@@ -341,7 +350,7 @@ def _alternatives(
     consts = [const_value(schema) for schema, _, _ in variants]
     if variants and all(is_const for is_const, _ in consts):
         choices = tuple(
-            Choice(value, schema.get("title") or _label(value))
+            Choice(value, schema.get("title") or _label(value), *_members(schema, 1))
             for (_, value), (schema, _, _) in zip(consts, variants, strict=True)
         )
         return ChoiceNode(meta=meta, nullable=nullable, choices=choices)
