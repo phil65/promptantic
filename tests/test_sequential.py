@@ -1,5 +1,6 @@
 import asyncio
 from decimal import Decimal
+from types import SimpleNamespace
 from typing import Annotated, Any, Literal
 
 from prompt_toolkit import PromptSession
@@ -128,6 +129,21 @@ def test_textual_unusable_when_not_installed(monkeypatch: pytest.MonkeyPatch) ->
 
     monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
     assert not api._textual_usable()
+
+
+@pytest.mark.parametrize("redirected", [None, "stdin", "stdout", "__stderr__"])
+def test_textual_needs_all_streams(monkeypatch: pytest.MonkeyPatch, redirected: str | None) -> None:
+    from promptantic import api
+
+    class Stream:
+        def __init__(self, terminal: bool) -> None:
+            self.isatty = lambda: terminal
+
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: object())
+    streams = {name: Stream(name != redirected) for name in ("stdin", "stdout", "__stderr__")}
+    fake = SimpleNamespace(**streams)
+    monkeypatch.setattr(api, "sys", fake)
+    assert api._textual_usable() == (redirected is None)
 
 
 async def test_end_of_input_cancels() -> None:

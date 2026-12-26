@@ -45,7 +45,8 @@ async def fill(
         title: Heading of the form (default: the schema's title).
         initial: Starting values, or an instance to edit (default: the schema's defaults).
         ui: ``textual`` (a form below the prompt), ``sequential`` (one prompt per field),
-            or ``auto``: textual when it's installed and the terminal is interactive.
+            or ``auto``: textual when it's installed and stdin, stdout and stderr are a
+            terminal.
 
     Raises:
         FormCancelledError: The user cancelled.
@@ -66,4 +67,7 @@ async def fill(
 def _textual_usable() -> bool:
     if importlib.util.find_spec("textual") is None:
         return False
-    return sys.stdin.isatty() and sys.stdout.isatty()
+    # Textual reads from stdin and draws to the original stderr
+    return all(
+        stream is not None and stream.isatty() for stream in (sys.stdin, sys.stdout, sys.__stderr__)
+    )
