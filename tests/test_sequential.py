@@ -505,3 +505,25 @@ async def test_validators_do_not_change_what_was_entered() -> None:
     result, lines = await run(Price, "5\n0\n\n2\n")
     assert "Please fix:" in lines
     assert result == Price.model_construct(cents=500, quantity=2)
+
+
+async def test_a_nullable_union_without_a_value_can_stay_empty() -> None:
+    class Cat(BaseModel):
+        name: str
+
+    class Dog(BaseModel):
+        breed: str
+
+    class Owner(BaseModel):
+        pet: Cat | Dog | None
+        code: int | str | None
+
+    result, _ = await run(Owner, "\n\n")
+    assert result == Owner(pet=None, code=None)
+    result, _ = await run(Owner, "2\nPug\n1\n7\n")
+    assert result == Owner(pet=Dog(breed="Pug"), code=7)
+    result, _ = await run(Owner, "\n\n\n\n", initial=result)  # a value is kept
+    assert result == Owner(pet=Dog(breed="Pug"), code=7)
+    # a property of a JSON Schema that isn't required
+    schema = {"type": "object", "properties": {"id": {"type": ["integer", "string"]}}}
+    assert (await run(schema, "\n"))[0] == {}

@@ -359,12 +359,11 @@ class _Asker:
         self, node: UnionNode, label: str, initial: Any, *, required: bool, depth: int
     ) -> Any | Unset:
         variants = node.variants
-        default = variant_index(node, initial)
+        optional = node.nullable or not required
+        # empty input means none, not the first variant, unless there's a value to start from
+        default = None if optional and initial is UNSET else variant_index(node, initial)
         index = await self._pick(
-            label or "Kind",
-            [v.label for v in variants],
-            default,
-            optional=node.nullable or not required,
+            label or "Kind", [v.label for v in variants], default, optional=optional
         )
         if index is None:
             return None if node.nullable else UNSET
