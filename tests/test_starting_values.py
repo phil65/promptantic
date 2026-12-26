@@ -2,10 +2,12 @@
 
 import asyncio
 from collections import deque
+from collections.abc import Callable
 from dataclasses import dataclass
 import datetime as dt
+from decimal import Decimal
 from enum import Enum
-from typing import Annotated, Any, TypedDict
+from typing import Annotated, Any, Literal, TypedDict
 import warnings
 from zoneinfo import ZoneInfo, available_timezones
 
@@ -16,23 +18,31 @@ from pydantic import (
     AliasChoices,
     AliasPath,
     BaseModel,
+    BeforeValidator,
     ConfigDict,
     Field,
+    Json,
     PlainSerializer,
+    RootModel,
     Secret,
     SecretBytes,
     SecretStr,
+    WithJsonSchema,
+    field_serializer,
+    model_serializer,
 )
 from pydantic.alias_generators import to_camel
+from pydantic.dataclasses import dataclass as pydantic_dataclass
+from pydantic.errors import PydanticInvalidForJsonSchema
 import pytest
 
 from promptantic import SKIP_PROMPT_KEY
-from promptantic.form import build_form, target_for
+from promptantic.form import FormValidationError, build_form, starting_value, target_for
 from promptantic.generator import initial_values
 from promptantic.sequential import fill_sequential
 
 
-async def sequential(target: type[Any], initial: dict[str, Any] | None = None) -> Any:
+async def sequential(target: Any, initial: Any = None) -> Any:
     """The form's result with every prompt accepted as it is."""
     with create_pipe_input() as pipe:
         pipe.send_text("\n" * 20)
@@ -41,7 +51,7 @@ async def sequential(target: type[Any], initial: dict[str, Any] | None = None) -
         return await asyncio.wait_for(form, timeout=10)
 
 
-async def textual(target: type[Any], initial: dict[str, Any] | None = None) -> Any:
+async def textual(target: Any, initial: Any = None) -> Any:
     pytest.importorskip("textual")
     from promptantic.textual import FormApp
 
@@ -313,3 +323,310 @@ async def test_generic_secret_values_are_not_masked(form: Any) -> None:
     edited = TokenConfig(token=Secret("real"), pin=Secret(9999), more={Secret("k1")})
     assert initial_values(edited) == {"token": "real", "pin": 9999, "more": ["k1"]}
     assert await form(TokenConfig, initial_values(edited)) == edited
+
+
+@FORMS
+async def test_none_in_any_field_is_kept(form: Any) -> None:
+    class Row(BaseModel):
+        value: Any
+        fallback: Any = 5
+        items: list[Any] = []
+        mapping: dict[str, Any] = {}
+
+    row = Row(value=None, fallback=None, items=[None, 1], mapping={"k": None})
+    assert await form(Row, initial_values(row)) == row
+
+
+@FORMS
+async def test_root_model_and_json_fields_can_be_edited(form: Any) -> None:
+    class Numbers(RootModel[list[int]]):
+        pass
+
+    class Count(RootModel[int]):
+        pass
+
+    class Job(BaseModel):
+        args: Json
+        default_obj: Json = {"k": 1}
+        text: Json = "hello"
+        nothing: Json = None
+
+    numbers = Numbers([1, 2])
+    assert await form(Numbers, initial_values(numbers)) == numbers
+    assert await form(list[int], [3, 4]) == [3, 4]
+    assert await form(Count, initial_values(Count(7))) == Count(7)
+
+    job = Job(args='{"a": 1}', text='"hi"', nothing="null")
+    assert await form(Job, initial_values(job)) == job
+
+
+@FORMS
+async def test_starting_values_can_be_objects(form: Any) -> None:
+    class Item(BaseModel):
+        name: str = "bob"
+        day: dt.date = dt.date(2026, 1, 1)
+
+    item = Item(name="alice", day=dt.date(2026, 12, 24))
+    assert await form(Item, {"name": "alice", "day": item.day}) == item
+    assert await form(Item, item) == item
+    assert await form(list[Item], [item]) == [item]
+    assert await form(list[int], (1, 2)) == [1, 2]
+
+
+@FORMS
+async def test_empty_text_is_kept(form: Any) -> None:
+    class Item(BaseModel):
+        name: str = "bob"
+        nick: str
+        code: Annotated[str, Field(min_length=2)] = ""  # a default isn't validated
+
+    item = Item(name="", nick="")
+    assert await form(Item, initial_values(item)) == item
+    assert await form(Item, {"nick": "x"}) == Item(nick="x")
+
+
+@FORMS
+async def test_non_finite_float_default_or_initial_is_kept(form: Any) -> None:
+    class Rule(BaseModel):
+        limit: Annotated[float, Field(multiple_of=0.5)] = float("inf")
+        floor: float = 0.0
+
+    assert await form(Rule) == Rule(limit=float("inf"), floor=0.0)
+    edited = Rule(limit=float("-inf"), floor=float("inf"))
+    assert await form(Rule, initial_values(edited)) == edited
+
+
+@FORMS
+async def test_decimal_keeps_exact_precision_and_trailing_zeros(form: Any) -> None:
+    class Invoice(BaseModel):
+        amount: Decimal = Decimal("1.1000")
+        big: Decimal = Decimal("12345678901234567890.12")
+        opt: Decimal | None = None
+
+    result = await form(Invoice)
+    assert result == Invoice()
+    assert str(result.amount) == "1.1000"
+    assert str(result.big) == "12345678901234567890.12"
+    edited = Invoice(
+        amount=Decimal("0.0100"), big=Decimal("99999999999999999999.99"), opt=Decimal("2.50")
+    )
+    result = await form(Invoice, initial_values(edited))
+    assert result == edited
+    assert str(result.amount) == "0.0100"
+    assert str(result.big) == "99999999999999999999.99"
+    assert str(result.opt) == "2.50"
+
+
+@FORMS
+async def test_list_of_literals_keeps_order_and_duplicates(form: Any) -> None:
+    class Steps(BaseModel):
+        steps: list[Literal["a", "b", "c"]] = ["c", "a", "c"]
+        picks: set[Literal["a", "b", "c"]] = {"a", "c"}
+
+    result = await form(Steps)
+    assert result == Steps()
+    assert result.steps == ["c", "a", "c"]
+
+
+@FORMS
+async def test_deque_of_literals_keeps_order_and_duplicates(form: Any) -> None:
+    class Steps(BaseModel):
+        steps: deque[Literal["a", "b", "c"]] = deque(["c", "a", "c"])
+
+    assert await form(Steps) == Steps()
+
+
+@FORMS
+async def test_tuples_of_older_drafts(form: Any) -> None:
+    items = {
+        "type": "array",
+        "items": [{"type": "string"}],
+        "additionalItems": {"type": "integer"},
+    }
+    schema = {"type": "object", "properties": {"cmd": items}}
+    assert await form(schema, {"cmd": ["resize", 80, 24]}) == {"cmd": ["resize", 80, 24]}
+    with pytest.raises(FormValidationError, match="cmd/1: 'x' is not of type 'integer'"):
+        target_for(schema).validate({"cmd": ["resize", "x"]})
+    items["additionalItems"] = False
+    with pytest.raises(FormValidationError, match="cmd: Items that aren't allowed"):
+        target_for(schema).validate({"cmd": ["resize", 80]})
+
+
+class Priority(Enum):
+    LOW = 1
+    HIGH = 2
+
+
+class Account(BaseModel):
+    password: SecretStr
+    color: Color = Color.RED
+    priorities: set[Priority] = set()
+    raw: bytes = b"x"
+    size: tuple[int, ...] = ()
+    parts: dict[str, Part] = {}
+
+
+@FORMS
+async def test_starting_values_from_model_dump(form: Any) -> None:
+    account = Account(
+        password=SecretStr("real"),
+        color=Color.BLUE,
+        priorities={Priority.HIGH},
+        raw=b"ab",
+        size=(1, 2),
+        parts={"a": Part(part_no=4)},
+    )
+    assert await form(Account, account.model_dump(by_alias=True)) == account
+    assert await form(Account, dict(account)) == account
+
+
+def test_starting_values_without_a_json_form_are_kept() -> None:
+    client = object()
+    values = {"client": client, "nested": [{"color": Color.RED, "client": client}]}
+    expected = {"client": client, "nested": [{"color": "red", "client": client}]}
+    assert starting_value(values) == expected
+
+
+class Rate(Enum):
+    LOW = Decimal("0.07")
+    STANDARD = Decimal("0.19")
+
+
+class Holiday(Enum):
+    NEW_YEAR = dt.date(2027, 1, 1)
+    CHRISTMAS = dt.date(2026, 12, 25)
+
+
+class Corner(Enum):
+    LEFT = (0, 1)
+    RIGHT = (1, 1)
+
+
+class Kind(Enum):
+    CARD = "card"
+    CASH = "cash"
+
+
+class Card(BaseModel):
+    kind: Literal[Kind.CARD] = Kind.CARD
+    number: str = "1"
+
+
+class Cash(BaseModel):
+    kind: Literal[Kind.CASH] = Kind.CASH
+    amount: Annotated[int, Field(ge=1)] = 2
+
+
+class Payment(BaseModel):
+    tagged: Annotated[Card | Cash, Field(discriminator="kind")] = Cash()
+    untagged: Card | Cash = Cash()
+    kind: Literal[Kind.CARD] | Literal[Kind.CASH] | None = Kind.CASH  # noqa: PYI030
+    rate: Rate = Rate.STANDARD
+    rates: list[Rate] = [Rate.LOW, Rate.LOW]
+    by_kind: dict[Kind, Rate] = {Kind.CARD: Rate.LOW}
+    pair: tuple[Rate, Corner] = (Rate.LOW, Corner.RIGHT)
+    corners: tuple[Corner, ...] = (Corner.RIGHT, Corner.LEFT)
+    holidays: set[Holiday] = {Holiday.CHRISTMAS}
+    mode: Literal[b"r", b"w"] = b"w"
+
+
+@FORMS
+async def test_choices_of_values_that_json_does_not_have(form: Any) -> None:
+    assert await form(Payment) == Payment()
+    edited = Payment(tagged=Card(number="5"), kind=None, rate=Rate.LOW, holidays=set())
+    assert await form(Payment, edited) == edited
+    assert await form(Rate, Rate.STANDARD) == Rate.STANDARD
+
+
+def test_errors_next_to_an_enum_tag() -> None:
+    value = {"tagged": {"kind": "cash", "amount": 0}, "rate": "0.07"}
+    with pytest.raises(FormValidationError) as caught:
+        target_for(Payment).validate(value)
+    assert [issue.path for issue in caught.value.issues] == [("tagged", "cash", "amount")]
+
+
+def _join(value: list[str]) -> str:
+    return ",".join(value)
+
+
+def _split(value: Any) -> Any:
+    return value.split("+") if isinstance(value, str) else value
+
+
+class Report(BaseModel):
+    tags: list[str]
+    labels: Annotated[list[str], PlainSerializer(_join)]
+    text_tags: Annotated[
+        tuple[str, ...],
+        BeforeValidator(_split),
+        PlainSerializer("+".join),
+        WithJsonSchema({"type": "string"}),
+    ]
+    day: dt.date
+    seconds: float
+    token: SecretStr
+    rate: Rate = Rate.LOW
+
+    @field_serializer("tags")
+    def _tags(self, value: list[str]) -> str:
+        return ",".join(value)
+
+    @field_serializer("day")
+    def _day(self, value: dt.date) -> str:
+        return value.strftime("%d/%m/%Y")
+
+    @field_serializer("seconds")
+    def _seconds(self, value: float) -> int:
+        return round(value)
+
+
+class Summary(BaseModel):
+    count: int = 1
+
+    @model_serializer
+    def _all(self) -> dict[str, str]:
+        return {"count": f"{self.count} items"}
+
+
+@FORMS
+async def test_serializers_do_not_change_the_value(form: Any) -> None:
+    class Folder(BaseModel):
+        report: Report
+        summaries: list[Summary]
+
+    report = Report(
+        tags=["a", "b"],
+        labels=["c", "d"],
+        text_tags=("e", "f"),
+        day=dt.date(2026, 2, 3),
+        seconds=1.4,
+        token=SecretStr("real"),
+    )
+    folder = Folder(report=report, summaries=[Summary(count=4)])
+    assert initial_values(folder)["report"]["text_tags"] == "e+f"  # the field is a text
+    assert await form(Folder, initial_values(folder)) == folder
+
+
+@FORMS
+async def test_a_field_that_is_not_asked_can_have_any_type(form: Any) -> None:
+    @pydantic_dataclass
+    class Hook:
+        on_done: Callable[[], Any] = Field(default=print, json_schema_extra={SKIP_PROMPT_KEY: True})
+
+    class Task(BaseModel):
+        name: str = "x"
+        callback: Callable[[], Any] = Field(default=print, json_schema_extra={"readOnly": True})
+        hook: Hook = Field(default_factory=Hook)
+
+    assert await form(Task) == Task()
+    edited = Task(name="y", callback=repr, hook=Hook(max))
+    assert await form(Task, edited) == edited
+    assert await form(Task, initial_values(edited)) == edited
+
+
+def test_a_field_that_is_asked_needs_a_json_schema() -> None:
+    class Task(BaseModel):
+        callback: Callable[[], Any] = print
+
+    with pytest.raises(PydanticInvalidForJsonSchema):
+        target_for(Task)

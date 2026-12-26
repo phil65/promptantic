@@ -6,10 +6,12 @@ value (:meth:`Editor.get_value`). The whole value is validated on submit.
 """
 
 from enum import Enum
-import json
+import math
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
+from rich.highlighter import Highlighter
 from textual.containers import Horizontal, Vertical
+from textual.events import Paste  # noqa: TC002  # Textual reads the signatures of handlers
 from textual.widget import Widget
 from textual.widgets import Button, Collapsible, Input, Label, Select, SelectionList, Static, Switch
 
@@ -26,7 +28,10 @@ from promptantic.form import (
     StringNode,
     TupleNode,
     UnionNode,
+    can_be_left_out,
+    empty_value,
     field_errors,
+    format_text,
     parse_text,
     variant_index,
 )
@@ -35,6 +40,7 @@ from promptantic.form import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from rich.text import Text
     from textual.app import ComposeResult
 
     from promptantic.form import FormNode
@@ -85,6 +91,9 @@ class Editor(Widget):
     Editor > .pa-errors { color: $text-error; height: auto; }
     Editor > .pa-errors.-empty { display: none; }
     """
+
+    can_leave_out = False
+    """Can be left out, without getting a default back (set by the containing object)."""
 
     def __init__(
         self,
@@ -186,12 +195,36 @@ def _hint(node: FormNode) -> str:
             }.get(fmt, fmt)
         case NumberNode(integer=True):
             return "whole number"
-        case NumberNode():
+        case NumberNode() | StringNode() if isinstance(
+            node, NumberNode
+        ) or node.meta.extensions.get("decimal"):
             return "number"
         case AnyNode():
             return "JSON"
         case _:
             return ""
+
+
+class _ShowLineBreaks(Highlighter):
+    """An input has one line: line breaks in its value are shown as a character."""
+
+    def highlight(self, text: Text) -> None:
+        text.plain = text.plain.replace("\n", "↵")
+
+
+class _Input(Input):
+    """An input that keeps all lines of a pasted text (Textual's keeps the first one)."""
+
+    def __init__(self, value: str, *, is_json: bool = False, **kwargs: Any) -> None:
+        super().__init__(value, highlighter=_ShowLineBreaks(), compact=True, **kwargs)
+        self.is_json = is_json
+
+    def _on_paste(self, event: Paste) -> None:
+        event.stop()
+        event.prevent_default()
+        # without the end of the last line, which is often copied, too
+        text = event.text.replace("\r\n", "\n").replace("\r", "\n").rstrip("\n")
+        self.replace(text.replace("\n", " ") if self.is_json else text, *self.selection)
 
 
 class TextEditor(Editor):
@@ -201,28 +234,36 @@ class TextEditor(Editor):
 
     def compose(self) -> ComposeResult:
         node = self.node
-        text = "" if self.initial in (UNSET, None) else self._format(self.initial)
+        self._initial_text = format_text(node, self.initial)
         input_type = "text"
         if isinstance(node, NumberNode):
             input_type = "integer" if node.integer else "number"
-        yield Input(
-            value=text,
+        yield _Input(
+            self._initial_text,
+            is_json=isinstance(node, AnyNode)
+            or (isinstance(node, StringNode) and node.content_media_type == "application/json"),
             placeholder=_hint(node),
             password=isinstance(node, StringNode) and node.secret,
             type=input_type,
-            compact=True,
         )
         yield self.errors_widget()
 
-    def _format(self, value: Any) -> str:
-        if isinstance(self.node, AnyNode):
-            return json.dumps(value)
-        return str(value)
-
     def get_value(self) -> Any | Unset:
         text = self.query_one(Input).value
-        value = parse_text(self.node, text)
-        return None if value is UNSET and self.node.nullable and text == "" else value
+        if (
+            isinstance(self.node, NumberNode)
+            and isinstance(self.initial, float)
+            and not math.isfinite(self.initial)
+            and text == self._initial_text
+        ):
+            return self.initial
+        if text == "":
+            if self.node.nullable:
+                return None
+            value = empty_value(self.node, self.initial, optional=self.can_leave_out)
+            if value is not UNSET:
+                return value
+        return parse_text(self.node, text)
 
     def on_input_changed(self, event: Input.Changed) -> None:
         event.stop()
@@ -341,16 +382,22 @@ class ListEditor(Editor):
                 for i, position in enumerate(self.node.positions):
                     value = initial[i] if i < len(initial) else UNSET
                     yield make_editor(position, (*self.path, i), value, self._register)
+                if self.node.rest is not None:
+                    fixed = len(self.node.positions)
+                    for i, value in enumerate(initial[fixed:], start=fixed):
+                        yield self._row(value, i)
             else:
                 for i, value in enumerate(initial):
                     yield self._row(value, i)
-        if isinstance(self.node, ArrayNode):
+        if isinstance(self.node, ArrayNode) or self.node.rest is not None:
             yield Button("+ Add", classes="pa-add", compact=True)
         yield self.errors_widget()
 
     def _row(self, value: Any, index: int) -> _Row:
-        node = cast("ArrayNode", self.node)
-        editor = make_editor(node.items, (*self.path, index), value, self._register)
+        """A row that can be removed; ``index``: its place in the value."""
+        item_node = self.node.items if isinstance(self.node, ArrayNode) else self.node.rest
+        assert item_node is not None
+        editor = make_editor(item_node, (*self.path, index), value, self._register)
         if isinstance(editor, ObjectEditor):
             editor.heading = f"#{index + 1}"  # rather than the item schema's (class) name
         editor.add_class("pa-entry")
@@ -358,7 +405,7 @@ class ListEditor(Editor):
 
     def _renumber(self) -> None:
         for i, editor in enumerate(self._editors()):
-            if isinstance(editor, ObjectEditor):
+            if isinstance(editor, ObjectEditor) and isinstance(editor.parent, _Row):
                 title = f"#{i + 1}"
                 editor.heading = title
                 for collapsible in editor.query_children(Collapsible):
@@ -370,7 +417,9 @@ class ListEditor(Editor):
     def _editors(self) -> list[Editor]:
         rows = self.query_children(".pa-rows").first(Vertical)
         if isinstance(self.node, TupleNode):
-            return list(rows.query_children(Editor))
+            fixed = list(rows.query_children(Editor))
+            extra = [row.query_children(Editor).first() for row in rows.query_children(_Row)]
+            return fixed + extra
         return [row.query_children(Editor).first() for row in rows.query_children(_Row)]
 
     def child_editors(self) -> list[Editor]:
@@ -392,6 +441,13 @@ class ListEditor(Editor):
     def get_value(self) -> Any | Unset:
         entered = [editor.get_value() for editor in self._editors()]
         values = [None if value is UNSET else value for value in entered]
+        if (
+            isinstance(self.node, TupleNode)
+            and self.node.rest is None
+            and self.node.allow_extra
+            and isinstance(self.initial, list | tuple)
+        ):
+            values.extend(self.initial[len(self.node.positions) :])
         empty = not values or (
             isinstance(self.node, TupleNode) and values.count(None) == len(values)
         )
@@ -401,7 +457,7 @@ class ListEditor(Editor):
         event.stop()
         if event.button.has_class("pa-add"):
             rows = self.query_children(".pa-rows").first(Vertical)
-            await rows.mount(self._row(UNSET, len(rows.query_children(_Row))))
+            await rows.mount(self._row(UNSET, len(self._editors())))
         elif event.button.has_class("pa-remove") and isinstance(event.button.parent, _Row):
             await event.button.parent.remove()
             self._renumber()
@@ -432,7 +488,7 @@ class MapEditor(Editor):
         editor = make_editor(value_node, (*self.path, key), value, self._register)
         editor.add_class("pa-entry")
         return _Row(
-            Input(value=key, placeholder="key", classes="pa-key", compact=True),
+            _Input(key, placeholder="key", classes="pa-key"),
             editor,
             Button("✕", classes="pa-remove", compact=True),
         )
@@ -528,6 +584,7 @@ class ObjectEditor(Editor):
             editor = make_editor(
                 prop.node, (*self.path, prop.name), initial.get(prop.name, UNSET), self._register
             )
+            editor.can_leave_out = can_be_left_out(prop.node, required=prop.required)
             self._editors[prop.name] = editor
             if isinstance(prop.node, ChoiceNode) and prop.node.fixed:
                 editor.display = False
@@ -678,4 +735,5 @@ class UnionEditor(Editor):
         editor = make_editor(self.node.variants[index].node, self.path, initial, self._register)
         if isinstance(editor, ObjectEditor):
             editor.fold = False  # the select above already names it
+        editor.can_leave_out = self.can_leave_out
         return editor

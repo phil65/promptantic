@@ -114,6 +114,8 @@ class Choice:
 
     value: Any
     label: str
+    member: int | None = None
+    """Number of the Python object that ``value`` stands for (``x-members`` in the schema)."""
 
 
 @dataclass(frozen=True)
@@ -144,6 +146,8 @@ class ArrayNode(NodeBase):
     min_items: int | None = None
     max_items: int | None = None
     unique: bool = False
+    allow_duplicates: bool = False
+    """Explicitly ordered / non-unique (``uniqueItems: false``), so not a multi-select set."""
     build_items: Callable[[], FormNode] | None = field(default=None, repr=False)
 
     @cached_property
@@ -156,7 +160,11 @@ class ArrayNode(NodeBase):
     @property
     def multi_choice(self) -> bool:
         """Items are choices and unique: a pick-several list rather than an item editor."""
-        return isinstance(self.items, ChoiceNode) and not self.items.fixed
+        return (
+            isinstance(self.items, ChoiceNode)
+            and not self.items.fixed
+            and not self.allow_duplicates
+        )
 
 
 @dataclass(frozen=True, eq=False)
@@ -165,10 +173,21 @@ class TupleNode(NodeBase):
 
     kind: Literal["tuple"] = "tuple"
     build_positions: Callable[[], tuple[FormNode, ...]] | None = field(default=None, repr=False)
+    build_rest: Callable[[], FormNode] | None = field(default=None, repr=False)
+    """Schema of items after ``positions`` (``items`` / ``additionalItems``); ``None`` if none."""
+    allow_extra: bool = False
+    """Whether extra items beyond ``positions`` are allowed."""
+    min_items: int | None = None
+    max_items: int | None = None
 
     @cached_property
     def positions(self) -> tuple[FormNode, ...]:
         return () if self.build_positions is None else self.build_positions()
+
+    @cached_property
+    def rest(self) -> FormNode | None:
+        """Node for items after the fixed positions, or ``None`` when there is none."""
+        return None if self.build_rest is None else self.build_rest()
 
 
 @dataclass(frozen=True)

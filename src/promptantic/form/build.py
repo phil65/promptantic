@@ -102,6 +102,12 @@ def _meta(schema: Mapping[str, Any]) -> Meta:
     )
 
 
+def _members(schema: Mapping[str, Any], count: int) -> list[int | None]:
+    """The numbers of the Python objects behind ``enum`` / ``const`` (see :class:`Choice`)."""
+    members = schema.get("x-members")
+    return members if isinstance(members, list) and len(members) == count else [None] * count
+
+
 def _label(value: Any) -> str:
     return value if isinstance(value, str) else repr(value)
 
@@ -118,9 +124,8 @@ def _node_from(s: dict[str, Any], resolver: Resolver[Any]) -> FormNode:  # noqa:
     if "const" in s:
         if s["const"] is None:
             return NullNode(meta=meta)
-        return ChoiceNode(
-            meta=meta, nullable=nullable, choices=(Choice(s["const"], _label(s["const"])),)
-        )
+        choice = Choice(s["const"], _label(s["const"]), *_members(s, 1))
+        return ChoiceNode(meta=meta, nullable=nullable, choices=(choice,))
 
     if isinstance(enum := s.get("enum"), list):
         values = [value for value in enum if value is not None]
@@ -134,7 +139,11 @@ def _node_from(s: dict[str, Any], resolver: Resolver[Any]) -> FormNode:  # noqa:
         return ChoiceNode(
             meta=meta,
             nullable=nullable or len(values) < len(enum),
-            choices=tuple(Choice(value, label_of[repr(value)]) for value in values),
+            choices=tuple(
+                Choice(value, label_of[repr(value)], member)
+                for value, member in zip(enum, _members(s, len(enum)), strict=True)
+                if value is not None
+            ),
         )
 
     for keyword in ("oneOf", "anyOf"):
@@ -216,30 +225,56 @@ def _exclusive(s: Mapping[str, Any], keyword: str, legacy_bound: str) -> float |
             return None
 
 
+def _tuple(
+    positions: list[JsonSchema],
+    extra: Any,
+    s: dict[str, Any],
+    meta: Meta,
+    nullable: bool,
+    resolver: Resolver[Any],
+) -> TupleNode:
+    min_items = s.get("minItems")
+    max_items = s.get("maxItems")
+    match extra:
+        case Mapping():
+            rest_schema: JsonSchema | None = cast("JsonSchema", extra)
+            allow_extra = True
+        case True:
+            rest_schema = True
+            allow_extra = True
+        case False:
+            rest_schema = None
+            allow_extra = False
+        case _:  # absent: extra items are allowed unless maxItems caps the tuple
+            # asked for only if minItems needs them, otherwise just kept
+            rest_schema = True if (min_items or 0) > len(positions) else None
+            allow_extra = max_items is None or max_items > len(positions)
+    return TupleNode(
+        meta=meta,
+        nullable=nullable,
+        build_positions=lambda: tuple(_node(p, resolver) for p in positions),
+        build_rest=(lambda: _node(rest_schema, resolver)) if rest_schema is not None else None,
+        allow_extra=allow_extra,
+        min_items=min_items,
+        max_items=max_items,
+    )
+
+
 def _array(
     s: dict[str, Any], meta: Meta, nullable: bool, resolver: Resolver[Any]
 ) -> ArrayNode | TupleNode:
     if isinstance(prefix := s.get("prefixItems"), list):
-        positions = list(prefix)
-        return TupleNode(
-            meta=meta,
-            nullable=nullable,
-            build_positions=lambda: tuple(_node(p, resolver) for p in positions),
-        )
+        return _tuple(list(prefix), s.get("items", UNSET), s, meta, nullable, resolver)
     items = s.get("items", True)
     if isinstance(items, list):  # draft 4-7 tuple form
-        positions = list(items)
-        return TupleNode(
-            meta=meta,
-            nullable=nullable,
-            build_positions=lambda: tuple(_node(p, resolver) for p in positions),
-        )
+        return _tuple(list(items), s.get("additionalItems", UNSET), s, meta, nullable, resolver)
     return ArrayNode(
         meta=meta,
         nullable=nullable,
         min_items=s.get("minItems"),
         max_items=s.get("maxItems"),
         unique=bool(s.get("uniqueItems", False)),
+        allow_duplicates=s.get("uniqueItems") is False,
         build_items=lambda: _node(items, resolver),
     )
 
@@ -315,7 +350,7 @@ def _alternatives(
     consts = [const_value(schema) for schema, _, _ in variants]
     if variants and all(is_const for is_const, _ in consts):
         choices = tuple(
-            Choice(value, schema.get("title") or _label(value))
+            Choice(value, schema.get("title") or _label(value), *_members(schema, 1))
             for (_, value), (schema, _, _) in zip(consts, variants, strict=True)
         )
         return ChoiceNode(meta=meta, nullable=nullable, choices=choices)
@@ -384,7 +419,7 @@ def _discriminator_mapping(s: Mapping[str, Any]) -> dict[str, str]:
     return {}
 
 
-def _variant_label(
+def _variant_label(  # noqa: PLR0911
     schema: Mapping[str, Any],
     raw: JsonSchema,
     discriminator: str | None,
@@ -403,6 +438,8 @@ def _variant_label(
         return str(title)
     if isinstance(ref, str):
         return ref.rsplit("/", 1)[-1]
+    if schema.get("x-decimal"):
+        return "decimal"
     types, _ = schema_types(schema)
     if types == ["array"] and isinstance(items := schema.get("items"), Mapping):
         item_types, _ = schema_types(items)

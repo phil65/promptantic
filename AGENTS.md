@@ -16,7 +16,7 @@ API stable.
   `FormCancelledError`, `FormValidationError`, `SchemaError`, `ModelGenerator`,
   `ModelCreator`, `ModelSpec`, `FieldSpec`, `PromptanticError`, `SKIP_PROMPT_KEY`.
 - `src/promptantic/api.py`: `fill(target, title=, initial=, ui=)`: picks the renderer
-  (`textual` when installed and stdin/stdout are TTYs, else `sequential`).
+  (`textual` when installed and stdin/stdout/stderr are TTYs, else `sequential`).
 - `src/promptantic/form/`: the core, no UI.
   - `target.py`: `FormTarget[T]` (schema + `validate()`); `target_for()` for a JSON Schema
     (jsonschema Draft 2020-12, formats checked, gives a dict) or a Python type (pydantic

@@ -13,28 +13,41 @@ from collections.abc import Iterator, Mapping
 import contextlib
 import dataclasses
 from dataclasses import dataclass
+from enum import Enum
 from functools import cache
 import json
-from typing import TYPE_CHECKING, Any, overload
+from typing import TYPE_CHECKING, Any, ClassVar, overload
+import warnings
 
-from jsonschema import Draft202012Validator, validators
+from jsonschema import Draft7Validator, Draft202012Validator, validators
 from pydantic import (
     AliasChoices,
     AliasPath,
     BaseModel,
+    PlainSerializer,
     RootModel,
     Secret,
     SecretBytes,
     SecretStr,
     TypeAdapter,
     ValidationError,
+    WrapSerializer,
 )
+from pydantic.errors import PydanticInvalidForJsonSchema
 from pydantic.json_schema import GenerateJsonSchema
-from pydantic_core import to_jsonable_python
+from pydantic_core import SchemaValidator, to_jsonable_python
 
 from promptantic.form.build import build_form
-from promptantic.form.nodes import ArrayNode, ObjectNode, StringNode, TupleNode, UnionNode
-from promptantic.form.values import format_checker
+from promptantic.form.nodes import (
+    UNSET,
+    ArrayNode,
+    ChoiceNode,
+    ObjectNode,
+    StringNode,
+    TupleNode,
+    UnionNode,
+)
+from promptantic.form.values import best_fit, format_checker, variant_index
 
 
 if TYPE_CHECKING:
@@ -43,8 +56,10 @@ if TYPE_CHECKING:
     from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
     from jsonschema.protocols import Validator
     from pydantic.fields import FieldInfo
+    from pydantic.json_schema import JsonSchemaValue
+    from pydantic_core import core_schema
 
-    from promptantic.form.nodes import FormNode
+    from promptantic.form.nodes import FormNode, Unset
 
 
 type Path = tuple[str | int, ...]
@@ -113,12 +128,32 @@ def _nullable(check: Any) -> Any:
     return checked
 
 
+def _items(validator: Any, items: Any, instance: Any, schema: Any) -> Any:
+    """``items``, also as the list of positions it was before 2020-12."""
+    draft = Draft7Validator if isinstance(items, list) else Draft202012Validator
+    return draft.VALIDATORS["items"](validator, items, instance, schema)
+
+
+def _additional_items(validator: Any, items: Any, instance: Any, schema: Any) -> Any:
+    """The items after those positions; without them the keyword means nothing."""
+    if not isinstance(schema.get("items"), list):
+        return None
+    return Draft7Validator.VALIDATORS["additionalItems"](validator, items, instance, schema)
+
+
 @cache
 def _schema_validator() -> type[Validator]:
-    """Draft 2020-12 validator that also understands OpenAPI's ``nullable: true``."""
+    """Draft 2020-12 validator that also understands OpenAPI's ``nullable: true``.
+
+    And the tuples of older drafts: ``items`` as a list, with ``additionalItems``.
+    """
+    checks = {
+        **Draft202012Validator.VALIDATORS,
+        "items": _items,
+        "additionalItems": _additional_items,
+    }
     return validators.extend(
-        Draft202012Validator,
-        {name: _nullable(check) for name, check in Draft202012Validator.VALIDATORS.items()},
+        Draft202012Validator, {name: _nullable(check) for name, check in checks.items()}
     )
 
 
@@ -166,7 +201,10 @@ def _is_secret(node: FormNode, path: Path) -> bool:
         case ArrayNode(), _:
             parts = [node.items]
         case TupleNode(), int(index):
-            parts = list(node.positions[index : index + 1])
+            if index < len(node.positions):
+                parts = [node.positions[index]]
+            elif node.rest is not None:
+                parts = [node.rest]
         case ObjectNode(), name:
             parts = [prop.node for prop in node.properties if prop.name == name]
             if not parts and node.additional is not None:
@@ -178,7 +216,7 @@ def _without_value(error: JsonSchemaValidationError) -> str:
     value = repr(error.instance)
     if error.message.startswith(value):  # "'abc' is too short"
         return f"The value{error.message.removeprefix(value)}"
-    if error.validator in ("items", "unevaluatedItems"):  # the messages quote these items
+    if error.validator in ("items", "additionalItems", "unevaluatedItems"):  # quoted there
         return "Items that aren't allowed"
     # the others name keys or limits only, except for the schema ``false``
     return error.message if error.validator else "No value is allowed"
@@ -201,6 +239,37 @@ def _dump(value: Any) -> Any:
     try:
         return _ANY.dump_python(value, by_alias=True, warnings=False)
     except TypeError:  # a set of models: their dicts aren't hashable. The parts are dumped alone
+        return value
+
+
+def starting_value(initial: Any) -> Any | Unset:
+    """``initial`` as it's given to a form (``None``: :data:`UNSET`, no starting value).
+
+    Instances and other objects become the JSON-like value a form shows and edits.
+    """
+    if initial is None:
+        return UNSET
+    if isinstance(initial, Mapping):
+        try:
+            return jsonable(unmask_secrets(dict(initial)))
+        except Exception:  # noqa: BLE001  # e.g. a serializer that fails
+            return dict(initial)
+    return jsonable(unmask_secrets(initial))
+
+
+def jsonable(value: Any) -> Any:
+    """``value`` as JSON-like data, with the parts as they are that have no such form.
+
+    A field that isn't asked for keeps them (a callback, a client).
+    """
+    try:
+        return to_jsonable_python(value)
+    except ValueError, TypeError:
+        match value:
+            case dict():
+                return {key: jsonable(part) for key, part in value.items()}
+            case list() | tuple():
+                return [jsonable(part) for part in value]
         return value
 
 
@@ -262,6 +331,7 @@ def _fields_input(
     """The fields of a model or dataclass that are set (``model_construct()`` may skip some)."""
     parents = (*parents, instance)
     bytes_differ = _reads_own_bytes(instance)
+    serialized = _own_serializers(instance)
     result: dict[str, Any] = {}
     for name, key in keys.items():
         try:
@@ -274,12 +344,52 @@ def _fields_input(
                 text = _form_input(value, _json_field(instance, name, dumped[name]), parents)
                 if "**********" not in str(text):  # a masked secret (in a set)
                     result[key] = text
+            if name in serialized and not _is_one_of(value, parents):
+                with contextlib.suppress(Exception):  # e.g. it can't be dumped otherwise
+                    own = _form_input(value, _dump(value), parents)
+                    if _is_plain(own, bytes_differ=bytes_differ):
+                        candidates = [own, result[key], dumped[name]]
+                        result[key] = _unserialized(instance, key, candidates)
         elif not _is_one_of(value, parents) and not isinstance(value, Iterator):
             # Excluded from output, often because it can't be dumped: a client, a callback, a
             # link to the parent, a stream that reading would use up. It is left out here, too
             with contextlib.suppress(Exception):
                 result[key] = to_jsonable_python(_form_input(value, _dump(value), parents))
     return result
+
+
+def _own_serializers(instance: Any) -> set[str]:
+    """The fields whose output is made by the user's code (``field_serializer`` etc.)."""
+    model = type(instance)
+    infos = getattr(model, "__pydantic_fields__", {})
+    names = {
+        name
+        for name, info in infos.items()
+        if any(isinstance(item, PlainSerializer | WrapSerializer) for item in info.metadata)
+    }
+    if decorators := getattr(model, "__pydantic_decorators__", None):
+        for serializer in decorators.field_serializers.values():
+            names |= set(serializer.info.fields)
+        if decorators.model_serializers:
+            names.add("*")
+    return set(infos) if "*" in names else names
+
+
+def _unserialized(instance: Any, key: str, values: list[Any]) -> Any:
+    """The field's value itself (the first), unless the output of its serializer fits better.
+
+    A serializer's output isn't input in general: it may be rounded, or a list as one text.
+    """
+    values = [jsonable(value) for value in values]
+    if all(value == values[0] for value in values):
+        return values[0]
+    with warnings.catch_warnings():  # about defaults: the form's own schema has them, too
+        warnings.simplefilter("ignore")
+        schema, _ = _form_schema(TypeAdapter(type(instance)))
+    node = build_form(schema)
+    fields = node.properties if isinstance(node, ObjectNode) else ()
+    [field] = [prop.node for prop in fields if prop.name == key]
+    return best_fit(field, values)
 
 
 def _is_plain(value: Any, *, bytes_differ: bool) -> bool:
@@ -333,16 +443,145 @@ def _input_name(name: str, info: FieldInfo | None) -> str:
     return name
 
 
-class _UnmaskedDefaults(GenerateJsonSchema):
-    """JSON Schema with the real defaults of secret fields.
+def _unless_skipped[T: Mapping[str, Any]](
+    field: T, json_schema: Callable[[T], JsonSchemaValue]
+) -> JsonSchemaValue:
+    try:
+        return json_schema(field)
+    except PydanticInvalidForJsonSchema:
+        extra = field.get("metadata", {}).get("pydantic_js_extra")
+        if not isinstance(extra, dict) or not (extra.get("skip_prompt") or extra.get("readOnly")):
+            raise
+        return {}
 
-    pydantic writes a ``SecretStr`` default as ``"**********"``; a form taking that as
-    the starting value would replace the declared default with the mask. The forms show
-    secret fields masked.
+
+class _UnmaskedDefaults(GenerateJsonSchema):
+    """JSON Schema tailored for interactive forms on Python types.
+
+    * Unmasks ``SecretStr`` / ``SecretBytes`` defaults (the forms mask them in the UI).
+    * Emits ``Decimal`` as a single pattern-validated string so input isn't rounded through float.
+    * Marks fields with a default (or a factory) that pydantic fills in when they're left out
+      (``x-filled-in``), so a form doesn't silently bring back a value the user removed.
+    * Marks ordered sequences (``list[...]``, ``tuple[T, ...]``, ...) with ``uniqueItems: false``
+      so lists of choices keep order and duplicates instead of becoming a multi-select set.
+    * Numbers the values that pydantic doesn't read from JSON (``x-members``): enum members
+      with a ``Decimal`` or a date, ``Literal[Kind.X]``. They are collected in ``members``.
+    * Accepts fields without a JSON Schema (a callback) if they aren't asked for.
     """
+
+    members: ClassVar[list[Any]]  # one list per target: set by a subclass
+
+    def model_field_schema(self, schema: core_schema.ModelField) -> JsonSchemaValue:
+        return _unless_skipped(schema, super().model_field_schema)
+
+    def dataclass_field_schema(self, schema: core_schema.DataclassField) -> JsonSchemaValue:
+        return _unless_skipped(schema, super().dataclass_field_schema)
+
+    def enum_schema(self, schema: core_schema.EnumSchema) -> JsonSchemaValue:
+        return self._with_members(super().enum_schema(schema), schema, schema["members"])
+
+    def literal_schema(self, schema: core_schema.LiteralSchema) -> JsonSchemaValue:
+        return self._with_members(super().literal_schema(schema), schema, schema["expected"])
+
+    def _with_members(
+        self, json_schema: JsonSchemaValue, schema: core_schema.CoreSchema, members: list[Any]
+    ) -> JsonSchemaValue:
+        raw = [member.value if isinstance(member, Enum) else member for member in members]
+        accepts = SchemaValidator(schema).isinstance_python
+        if all(accepts(to_jsonable_python(value)) for value in raw):
+            return json_schema
+        return {**json_schema, "x-members": [self._number(member) for member in members]}
+
+    def _number(self, member: Any) -> int:
+        for i, known in enumerate(self.members):
+            if known is member:
+                return i
+        self.members.append(member)
+        return len(self.members) - 1
 
     def encode_default(self, dft: Any) -> Any:
         return super().encode_default(unmask_secrets(dft))
+
+    def default_schema(self, schema: core_schema.WithDefaultSchema) -> JsonSchemaValue:
+        return {**super().default_schema(schema), "x-filled-in": True}
+
+    def decimal_schema(self, schema: core_schema.DecimalSchema) -> JsonSchemaValue:
+        json_schema: JsonSchemaValue = {
+            "type": "string",
+            "pattern": self.build_decimal_pattern(schema),
+            "x-decimal": True,
+        }
+        limits = {key: schema.get(key) for key in ("ge", "gt", "le", "lt", "multiple_of")}
+        if limits := {key: str(limit) for key, limit in limits.items() if limit is not None}:
+            json_schema["x-decimal-limits"] = limits
+        return json_schema
+
+    def list_schema(self, schema: core_schema.ListSchema) -> JsonSchemaValue:
+        json_schema = super().list_schema(schema)
+        json_schema.setdefault("uniqueItems", False)
+        return json_schema
+
+    def deque_schema(self, schema: core_schema.DequeSchema) -> JsonSchemaValue:
+        return {"uniqueItems": False, **super().deque_schema(schema)}
+
+    def generator_schema(self, schema: core_schema.GeneratorSchema) -> JsonSchemaValue:
+        return {"uniqueItems": False, **super().generator_schema(schema)}
+
+    def tuple_schema(self, schema: core_schema.TupleSchema) -> JsonSchemaValue:
+        json_schema = super().tuple_schema(schema)
+        if "variadic_item_index" in schema and "prefixItems" not in json_schema:
+            json_schema.setdefault("uniqueItems", False)
+        return json_schema
+
+
+def _form_schema(adapter: TypeAdapter[Any]) -> tuple[JsonSchemaValue, list[Any]]:
+    """The JSON Schema for a form, and the objects its ``x-members`` are the numbers of."""
+
+    class Generator(_UnmaskedDefaults):
+        members: ClassVar[list[Any]] = []
+
+    return adapter.json_schema(schema_generator=Generator), Generator.members
+
+
+def _with_members(node: FormNode, value: Any, members: list[Any]) -> Any:
+    """``value`` with the Python objects (``members``) for the JSON values of choices."""
+    match node, value:
+        case ChoiceNode(), _:
+            for choice in node.choices:
+                if choice.value == value and choice.member is not None:
+                    return members[choice.member]
+        case ArrayNode(), list():
+            return [_with_members(node.items, item, members) for item in value]
+        case TupleNode(), list():
+            rest = [] if node.rest is None else [node.rest] * len(value)
+            parts = [*node.positions, *rest][: len(value)]
+            items = [_with_members(p, v, members) for p, v in zip(parts, value, strict=False)]
+            return items + value[len(items) :]
+        case ObjectNode(), dict():
+            declared = {prop.name: prop.node for prop in node.properties}
+            return {
+                key: item if part is None else _with_members(part, item, members)
+                for key, item in value.items()
+                for part in [declared.get(key, node.additional)]
+            }
+        case UnionNode(), _:
+            index = variant_index(node, value)
+            if index is not None:
+                return _with_members(node.variants[index].node, value, members)
+    return value
+
+
+def _copied(value: Any) -> Any:
+    """``value`` with new dicts and lists: validators may change the ones they get.
+
+    A form that is asked again starts from what the user entered.
+    """
+    match value:
+        case dict():
+            return {key: _copied(part) for key, part in value.items()}
+        case list():
+            return [_copied(part) for part in value]
+    return value
 
 
 def _type_target(target: type[Any]) -> FormTarget[Any]:
@@ -354,19 +593,31 @@ def _type_target(target: type[Any]) -> FormTarget[Any]:
         except TypeError, ValueError:  # the starting values had other objects
             text = None
         try:
-            try:
-                return adapter.validate_python(value)
-            except ValidationError:
-                if text is None:
-                    raise
-                # The form's value is JSON-like: strict types take dates as text, tuples as
-                # lists, ... from JSON only
-                return adapter.validate_json(text)
+            return adapter.validate_python(_copied(value))
         except ValidationError as exc:
-            issues = [
-                Issue(path=tuple(error["loc"]), message=error["msg"]) for error in exc.errors()
-            ]
-            raise FormValidationError(issues) from exc
+            problem = exc
+        if text is not None:
+            # The form's value is JSON-like: strict types take dates as text, tuples as
+            # lists, ... from JSON only
+            try:
+                return adapter.validate_json(text)
+            except ValidationError as exc:
+                problem = exc
+        if members:
+            try:
+                return adapter.validate_python(
+                    _with_members(build_form(schema), _copied(value), members)
+                )
+            except ValidationError as exc:
+                if exc.error_count() <= problem.error_count():  # without those about members
+                    problem = exc
+        # a union's variant is named by its tag: "card" in the form, not <Kind.CARD: 'card'>
+        tags = {repr(m): to_jsonable_python(m.value) for m in members if isinstance(m, Enum)}
+        issues = [
+            Issue(path=tuple(tags.get(part, part) for part in error["loc"]), message=error["msg"])
+            for error in problem.errors()
+        ]
+        raise FormValidationError(issues) from problem
 
-    schema = adapter.json_schema(schema_generator=_UnmaskedDefaults)
+    schema, members = _form_schema(adapter)
     return FormTarget(schema=schema, validate_value=validate)

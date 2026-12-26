@@ -1,10 +1,20 @@
 import asyncio
+from decimal import Decimal
+from types import SimpleNamespace
 from typing import Annotated, Any, Literal
 
 from prompt_toolkit import PromptSession
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
-from pydantic import BaseModel, ConfigDict, Field, SecretStr, create_model, field_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SecretStr,
+    create_model,
+    field_validator,
+    model_validator,
+)
 from pydantic.alias_generators import to_camel
 import pytest
 
@@ -127,6 +137,21 @@ def test_textual_unusable_when_not_installed(monkeypatch: pytest.MonkeyPatch) ->
 
     monkeypatch.setattr("importlib.util.find_spec", lambda name: None)
     assert not api._textual_usable()
+
+
+@pytest.mark.parametrize("redirected", [None, "stdin", "stdout", "__stderr__"])
+def test_textual_needs_all_streams(monkeypatch: pytest.MonkeyPatch, redirected: str | None) -> None:
+    from promptantic import api
+
+    class Stream:
+        def __init__(self, terminal: bool) -> None:
+            self.isatty = lambda: terminal
+
+    monkeypatch.setattr("importlib.util.find_spec", lambda name: object())
+    streams = {name: Stream(name != redirected) for name in ("stdin", "stdout", "__stderr__")}
+    fake = SimpleNamespace(**streams)
+    monkeypatch.setattr(api, "sys", fake)
+    assert api._textual_usable() == (redirected is None)
 
 
 async def test_end_of_input_cancels() -> None:
@@ -397,3 +422,116 @@ async def test_the_question_about_an_entry_does_not_show_secrets(kind: Any, ques
         result = await asyncio.wait_for(form, timeout=10)
     assert result.model_dump() == {"names": {}}
     assert f"{question}? [Y/n]: " in questions
+
+
+async def test_prefix_items_with_extra_items() -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "cmd": {
+                "type": "array",
+                "prefixItems": [{"type": "string"}],
+                "items": {"type": "integer"},
+                "minItems": 3,
+            }
+        },
+        "required": ["cmd"],
+    }
+    # Starting value accepted unchanged
+    result, _ = await run(schema, "\n\n\nn\n", initial={"cmd": ["resize", 80, 24]})
+    assert result == {"cmd": ["resize", 80, 24]}
+    # Entering from scratch meets minItems=3 and allows adding one more
+    result, _ = await run(schema, "move\n10\n20\ny\n30\nn\n")
+    assert result == {"cmd": ["move", 10, 20, 30]}
+
+    # Without `items`, extra starting values are kept
+    open_schema = {
+        "type": "object",
+        "properties": {"cmd": {"type": "array", "prefixItems": [{"type": "string"}]}},
+    }
+    result, _ = await run(open_schema, "\n", initial={"cmd": ["resize", 80, 24]})
+    assert result == {"cmd": ["resize", 80, 24]}
+    # ... but asked for if minItems needs them
+    open_schema["properties"]["cmd"]["minItems"] = 2
+    result, _ = await run(open_schema, 'move\n{"x": 1}\nn\n')
+    assert result == {"cmd": ["move", {"x": 1}]}
+
+
+async def test_decimal_is_asked_as_one_exact_field() -> None:
+    class Price(BaseModel):
+        amount: Decimal
+
+    # No union prompt; "1.1000" and high precision are preserved without float rounding
+    result, _ = await run(Price, "12345678901234567890.12\n")
+    assert result == Price(amount=Decimal("12345678901234567890.12"))
+    assert str(result.amount) == "12345678901234567890.12"
+    result, _ = await run(Price, "1.1000\n")
+    assert str(result.amount) == "1.1000"
+
+
+async def test_text_at_a_yes_no_question_is_not_a_no() -> None:
+    class Contact(BaseModel):
+        tags: list[str] = []
+        address: Address | None = None
+
+    # the prompt keeps the text and shows an error: it's replaced (Ctrl-U) by an answer
+    keys = "red\n\x15y\nred\nn\nRome\n\x15yes\nMain St 1\nRome\n"
+    result, _ = await run(Contact, keys)
+    assert result == Contact(tags=["red"], address=Address(street="Main St 1", city="Rome"))
+    # a typo doesn't remove what is there
+    result, _ = await run(Contact, "\n\nyep\n\x15\n\n\n", initial=result.model_dump())
+    assert result.address == Address(street="Main St 1", city="Rome")
+
+
+async def test_validators_do_not_change_what_was_entered() -> None:
+    class Price(BaseModel):
+        cents: int
+        quantity: int
+
+        @model_validator(mode="before")
+        @classmethod
+        def _from_euros(cls, data: Any) -> Any:
+            data["cents"] *= 100
+            return data
+
+        @field_validator("quantity")
+        @classmethod
+        def _some(cls, value: int) -> int:
+            if value < 1:
+                raise ValueError("at least 1")
+            return value
+
+    # the first round fails, the second one starts with 5 again
+    result, lines = await run(Price, "5\n0\n\n2\n")
+    assert "Please fix:" in lines
+    assert result == Price.model_construct(cents=500, quantity=2)
+
+
+async def test_a_nullable_union_without_a_value_can_stay_empty() -> None:
+    class Cat(BaseModel):
+        name: str
+
+    class Dog(BaseModel):
+        breed: str
+
+    class Owner(BaseModel):
+        pet: Cat | Dog | None
+        code: int | str | None
+
+    result, _ = await run(Owner, "\n\n")
+    assert result == Owner(pet=None, code=None)
+    result, _ = await run(Owner, "2\nPug\n1\n7\n")
+    assert result == Owner(pet=Dog(breed="Pug"), code=7)
+    result, _ = await run(Owner, "\n\n\n\n", initial=result)  # a value is kept
+    assert result == Owner(pet=Dog(breed="Pug"), code=7)
+    # a property of a JSON Schema that isn't required
+    schema = {"type": "object", "properties": {"id": {"type": ["integer", "string"]}}}
+    assert (await run(schema, "\n"))[0] == {}
+
+
+async def test_a_key_entered_twice_is_edited() -> None:
+    schema = {"type": "object", "additionalProperties": {"type": "integer"}}
+    result, lines = await run(schema, "y\na\n1\ny\na\n\ny\nb\n2\nn\n")
+    assert result == {"a": 1, "b": 2}  # Enter keeps the first value
+    assert "  a is already there, this changes it" in lines
+    assert (await run(schema, "y\na\n1\ny\na\n3\nn\n"))[0] == {"a": 3}

@@ -10,6 +10,7 @@ __lazy_modules__ = frozenset({"jsonschema"})
 
 import contextlib
 import datetime as dt
+from decimal import Decimal, InvalidOperation
 from functools import cache
 import json
 import math
@@ -129,6 +130,11 @@ def variant_index(node: UnionNode, value: Any) -> int | None:
     return min(fitting, key=lambda i: _mismatches(variants[i].node, value), default=0)
 
 
+def best_fit(node: FormNode, values: list[Any]) -> Any:
+    """The one of ``values`` that is closest to what ``node`` describes (the first of equals)."""
+    return min(values, key=lambda value: _mismatches(node, value))
+
+
 type _Mismatches = tuple[int, int, int, int]
 """Values of another kind, keys that aren't allowed, broken constraints (or missing keys),
 and keys that are allowed but not declared: from most to least telling."""
@@ -152,7 +158,14 @@ def _mismatches(node: FormNode, value: Any, *, levels: int = 4) -> _Mismatches:
             parts = [(node.items, item) for item in value]
         case TupleNode():
             parts = list(zip(node.positions, value, strict=False))
-            found.append((0, 0, abs(len(node.positions) - len(value)), 0))
+            extra = value[len(node.positions) :]
+            if extra:
+                if node.rest is not None:
+                    parts += [(node.rest, item) for item in extra]
+                elif not node.allow_extra:
+                    found.append((0, 0, len(extra), 0))
+            if len(value) < len(node.positions):
+                found.append((0, 0, len(node.positions) - len(value), 0))
         case ObjectNode():
             declared = {prop.name: prop.node for prop in node.properties}
             extra = [key for key in value if key not in declared]
@@ -194,6 +207,56 @@ def _fits(node: FormNode, value: Any) -> bool:  # noqa: PLR0911
             return True
 
 
+def format_text(node: StringNode | NumberNode | AnyNode, value: Any) -> str:
+    """Format a starting value for display in a text input (``""`` when empty)."""
+    if value is UNSET:
+        return ""
+    if isinstance(node, AnyNode):
+        return json.dumps(value)
+    if isinstance(node, StringNode):
+        is_json = node.content_media_type == "application/json"
+        if value is None:
+            return "null" if is_json and not node.nullable else ""
+        if is_json and not (isinstance(value, str) and _is_json(value)):
+            return json.dumps(value)
+    return "" if value is None else str(value)
+
+
+def empty_value(node: StringNode | NumberNode | AnyNode, initial: Any, *, optional: bool) -> Any:
+    """The value of a field that is empty, but had the starting value ``initial``.
+
+    Args:
+        node: The field.
+        initial: Its starting value.
+        optional: The field can be left out, without getting a default back.
+
+    Raises:
+        FieldError: The field needs a value, and empty text isn't one.
+    """
+    removed = format_text(node, initial) != ""
+    if not removed and initial != "":
+        return UNSET
+    if optional and (removed or node.meta.default == "" or field_errors(node, "")):
+        return UNSET
+    if isinstance(node, StringNode) and not node.meta.extensions.get("decimal"):
+        return ""
+    raise FieldError("A value is required")
+
+
+def can_be_left_out(node: FormNode, *, required: bool) -> bool:
+    """Whether a property can be left out, without getting a value back as its default."""
+    filled_in = node.meta.extensions.get("filled-in") and node.meta.default not in ("", None)
+    return not required and not filled_in
+
+
+def _is_json(text: str) -> bool:
+    try:
+        json.loads(text)
+    except ValueError:
+        return False
+    return True
+
+
 def parse_text(node: StringNode | NumberNode | AnyNode, text: str) -> Any | Unset:
     """The value typed ``text`` stands for; :data:`UNSET` for empty input.
 
@@ -208,6 +271,8 @@ def parse_text(node: StringNode | NumberNode | AnyNode, text: str) -> Any | Unse
             if node.format in ("date", "date-time") and _NUMBER.fullmatch(text):
                 msg = f"Not a valid {node.format}"
                 raise FieldError(msg)
+            if node.meta.extensions.get("decimal"):  # kept as text, so it isn't rounded
+                return text.strip().replace("_", "")
             return text
         case NumberNode(integer=True):
             try:
@@ -282,6 +347,8 @@ def field_errors(node: FormNode, value: Any) -> list[str]:  # noqa: PLR0911
 def _string_errors(node: StringNode, value: Any) -> list[str]:
     if not isinstance(value, str):
         return ["Expected text"]
+    if node.meta.extensions.get("decimal"):
+        return _decimal_errors(node, value)
     errors = []
     if node.min_length is not None and len(value) < node.min_length:
         errors.append(f"At least {node.min_length} character(s)")
@@ -295,6 +362,43 @@ def _string_errors(node: StringNode, value: Any) -> list[str]:
     if node.format is not None and not _formats().conforms(value, node.format):
         errors.append(f"Not a valid {node.format}")
     return errors
+
+
+def _decimal_errors(node: StringNode, text: str) -> list[str]:
+    """Like :func:`_number_errors`, for a number that is kept as text."""
+    try:
+        value = Decimal(text)
+    except InvalidOperation:
+        return ["Enter a number"]
+    with contextlib.suppress(re.PatternError):
+        if node.pattern is not None and re.search(node.pattern, text) is None:
+            return ["Too many digits" if value.is_finite() else "Enter a finite number"]
+    if value.is_nan():
+        return []
+    bounds = _decimal_limits(node)
+    errors = []
+    if "ge" in bounds and value < bounds["ge"]:
+        errors.append(f"At least {bounds['ge']}")
+    if "le" in bounds and value > bounds["le"]:
+        errors.append(f"At most {bounds['le']}")
+    if "gt" in bounds and value <= bounds["gt"]:
+        errors.append(f"More than {bounds['gt']}")
+    if "lt" in bounds and value >= bounds["lt"]:
+        errors.append(f"Less than {bounds['lt']}")
+    with contextlib.suppress(ArithmeticError):  # too large for a remainder
+        if "multiple_of" in bounds and value % bounds["multiple_of"]:
+            errors.append(f"A multiple of {bounds['multiple_of']}")
+    return errors
+
+
+def _decimal_limits(node: StringNode) -> dict[str, Decimal]:
+    """The usable limits; any schema can have the ``x-decimal-limits`` key."""
+    limits = node.meta.extensions.get("decimal-limits")
+    bounds: dict[str, Decimal] = {}
+    for key, limit in limits.items() if isinstance(limits, dict) else ():
+        with contextlib.suppress(InvalidOperation):
+            bounds[key] = Decimal(str(limit))
+    return {key: bound for key, bound in bounds.items() if not bound.is_nan()}
 
 
 def _number_errors(node: NumberNode, value: Any) -> list[str]:
@@ -317,5 +421,7 @@ def _number_errors(node: NumberNode, value: Any) -> list[str]:
 
 
 def _is_multiple(value: float, step: float) -> bool:
+    if not math.isfinite(value):  # a starting value: the final validation decides
+        return True
     quotient = value / step
     return math.isclose(quotient, round(quotient), abs_tol=1e-9)

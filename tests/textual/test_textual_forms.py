@@ -1,10 +1,12 @@
 import datetime as dt
+from decimal import Decimal
 from functools import partialmethod
-from typing import TYPE_CHECKING, Annotated, Any, Literal, cast
+from typing import TYPE_CHECKING, Annotated, Any, Literal, TypedDict, cast
 
-from pydantic import BaseModel, Field, create_model, field_validator
+from pydantic import BaseModel, Field, SecretStr, create_model, field_validator
 import pytest
 from textual.app import App
+from textual.events import Paste
 from textual.widgets import Button, Collapsible, Input, Select, Static, Switch
 
 from promptantic import PromptanticError
@@ -528,3 +530,166 @@ async def test_submit_keeps_unreadable_fields_marked() -> None:
         assert _shown_errors(editors[0]) == []
         assert _shown_errors(editors[1]) == ["Not a valid date"]
         assert "Not a valid date" in str(app.query_one("#pa-summary", Static).render())
+
+
+async def test_clearing_a_defaulted_field_does_not_silently_restore_default() -> None:
+    class Item(BaseModel):
+        name: str = "bob"
+        count: int = 3
+
+    # Clearing a string default submits ""; clearing a number default is an error
+    app = FormApp(target_for(Item))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        name, count = inputs(app)
+        name.value = ""
+        count.value = ""
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        assert app.is_running
+        assert "required" in str(app.query_one("#pa-summary", Static).render()).lower()
+        count.value = "5"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == Item(name="", count=5)
+
+    # Editing an instance and clearing name also submits "" instead of restoring "bob"
+    app = FormApp(target_for(Item), initial={"name": "alice", "count": 9})
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        inputs(app)[0].value = ""
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == Item(name="", count=9)
+
+
+async def _submit_emptied(target: Any, initial: dict[str, Any] | None) -> Any:
+    app = FormApp(target_for(target), initial=initial)
+    async with app.run_test(size=(100, 50)) as pilot:
+        await pilot.pause()
+        for field in inputs(app):
+            field.value = ""
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        errors = _shown_errors(app)
+    return errors or app.return_value
+
+
+async def test_emptied_optional_fields_without_a_default_are_left_out() -> None:
+    class Options(TypedDict, total=False):
+        age: int
+        nick: str
+
+    schema = {
+        "type": "object",
+        "properties": {
+            "age": {"type": "integer", "default": 3},
+            "mail": {"type": "string", "format": "email"},
+            "size": {"type": ["integer", "string"]},
+            "extra": {},
+        },
+    }
+    assert await _submit_emptied(Options, {"age": 5, "nick": "bob"}) == {}
+    values = {"age": 5, "mail": "a@b.de", "size": 1, "extra": [1]}
+    assert await _submit_emptied(schema, values) == {}
+
+
+async def test_emptied_fields_do_not_get_a_default_back() -> None:
+    class Item(BaseModel):
+        name: str = Field(default_factory=lambda: "bob")
+        count: int = Field(default_factory=lambda: 3)
+        size: int | str = 5
+        price: Decimal = Decimal("1.50")
+
+    errors = await _submit_emptied(Item, {"name": "alice", "count": 9})
+    assert errors == ["A value is required"] * 3
+
+
+async def test_prefix_items_with_extra_items_in_textual() -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            "cmd": {
+                "type": "array",
+                "prefixItems": [{"type": "string"}],
+                "items": {"type": "integer"},
+                "minItems": 3,
+            }
+        },
+        "required": ["cmd"],
+    }
+    # Starting extra items are preserved and editable, and more can be added
+    app = FormApp(target_for(schema), initial={"cmd": ["resize", 80, 24]})
+    async with app.run_test(size=(100, 50)) as pilot:
+        await pilot.pause()
+        lst = app.query_one(ListEditor)
+        await pilot.click(lst.query_children(".pa-add").first())
+        await pilot.pause()
+        lst.query(Input).last().value = "16"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == {"cmd": ["resize", 80, 24, 16]}
+
+    # Without `items`, extra starting values are kept untouched
+    open_schema = {
+        "type": "object",
+        "properties": {"cmd": {"type": "array", "prefixItems": [{"type": "string"}]}},
+    }
+    app = FormApp(target_for(open_schema), initial={"cmd": ["resize", 80, 24]})
+    async with app.run_test(size=(100, 50)) as pilot:
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == {"cmd": ["resize", 80, 24]}
+
+
+async def test_decimal_input_does_not_round_through_float() -> None:
+    class Price(BaseModel):
+        amount: Decimal
+
+    app = FormApp(target_for(Price))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        inp = app.query_one(Input)
+        inp.value = "12345678901234567890.12"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == Price(amount=Decimal("12345678901234567890.12"))
+    assert str(app.return_value.amount) == "12345678901234567890.12"
+
+
+async def test_all_lines_of_a_pasted_text_are_kept() -> None:
+    class Note(BaseModel):
+        text: str
+        key: SecretStr
+        number: int
+        data: Any
+
+    pasted = {
+        "text": "first\r\nsecond\r\rthird\r\n",
+        "key": "-----BEGIN KEY-----\nabc\n-----END KEY-----\n",
+        "number": "5\n",
+        "data": '{\n"a": 1\n}\n',
+    }
+    app = FormApp(target_for(Note))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        for field, text in zip(inputs(app), pasted.values(), strict=True):
+            field.focus()
+            await pilot.pause()
+            field.post_message(Paste(text))
+            await pilot.pause()
+        shown = inputs(app)[0].render_line(0).text
+        app.action_submit()
+        await pilot.pause()
+    assert "first↵second↵↵third" in shown
+    note = app.return_value
+    assert note.text == "first\nsecond\n\nthird"
+    assert note.key.get_secret_value() == "-----BEGIN KEY-----\nabc\n-----END KEY-----"
+    assert (note.number, note.data) == (5, {"a": 1})
