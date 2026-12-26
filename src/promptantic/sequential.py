@@ -392,7 +392,11 @@ class _Asker:
         return kept
 
     async def _confirm(self, question: str, *, default: bool = False) -> bool:
-        answer = await self._prompt(f"{question}? [{'Y/n' if default else 'y/N'}]")
+        def check(text: str) -> None:
+            if text.strip().lower() not in ("", *_YES, *_NO):
+                raise FieldError("Answer y or n")
+
+        answer = await self._prompt(f"{question}? [{'Y/n' if default else 'y/N'}]", validator=check)
         answer = answer.strip().lower()
         return default if answer == "" else answer in _YES
 

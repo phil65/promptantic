@@ -459,3 +459,17 @@ async def test_decimal_is_asked_as_one_exact_field() -> None:
     assert str(result.amount) == "12345678901234567890.12"
     result, _ = await run(Price, "1.1000\n")
     assert str(result.amount) == "1.1000"
+
+
+async def test_text_at_a_yes_no_question_is_not_a_no() -> None:
+    class Contact(BaseModel):
+        tags: list[str] = []
+        address: Address | None = None
+
+    # the prompt keeps the text and shows an error: it's replaced (Ctrl-U) by an answer
+    keys = "red\n\x15y\nred\nn\nRome\n\x15yes\nMain St 1\nRome\n"
+    result, _ = await run(Contact, keys)
+    assert result == Contact(tags=["red"], address=Address(street="Main St 1", city="Rome"))
+    # a typo doesn't remove what is there
+    result, _ = await run(Contact, "\n\nyep\n\x15\n\n\n", initial=result.model_dump())
+    assert result.address == Address(street="Main St 1", city="Rome")
