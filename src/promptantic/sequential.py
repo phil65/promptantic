@@ -321,8 +321,14 @@ class _Asker:
             )
         while await self._confirm(f"Add an entry to {label}"):
             key = await self._prompt("Key", validator=_non_empty)
+            if key in result:
+                self.echo(f"  {key} is already there, this changes it")
             result[key] = await self.ask(
-                value_node, f"{label}.{key}", UNSET, required=True, depth=depth + 1
+                value_node,
+                f"{label}.{key}",
+                result.get(key, UNSET),
+                required=True,
+                depth=depth + 1,
             )
         return None if not result and _null_when_empty(node, initial) else result
 

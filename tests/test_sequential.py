@@ -527,3 +527,11 @@ async def test_a_nullable_union_without_a_value_can_stay_empty() -> None:
     # a property of a JSON Schema that isn't required
     schema = {"type": "object", "properties": {"id": {"type": ["integer", "string"]}}}
     assert (await run(schema, "\n"))[0] == {}
+
+
+async def test_a_key_entered_twice_is_edited() -> None:
+    schema = {"type": "object", "additionalProperties": {"type": "integer"}}
+    result, lines = await run(schema, "y\na\n1\ny\na\n\ny\nb\n2\nn\n")
+    assert result == {"a": 1, "b": 2}  # Enter keeps the first value
+    assert "  a is already there, this changes it" in lines
+    assert (await run(schema, "y\na\n1\ny\na\n3\nn\n"))[0] == {"a": 3}
