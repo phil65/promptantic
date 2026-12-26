@@ -37,6 +37,7 @@ from pydantic.errors import PydanticInvalidForJsonSchema
 from pydantic.json_schema import GenerateJsonSchema
 from pydantic_core import SchemaValidator, to_jsonable_python
 
+from promptantic.exceptions import SchemaError
 from promptantic.form.build import build_form
 from promptantic.form.nodes import (
     UNSET,
@@ -93,6 +94,9 @@ class FormTarget[T]:
 
     schema: Mapping[str, Any]
     validate_value: Callable[[Any], T]
+    python_patterns: bool = False
+    """Check patterns with look-around or backreferences while typing. Only :mod:`re` has
+    them, which some patterns keep busy without end: not for schemas from elsewhere."""
 
     @property
     def title(self) -> str | None:
@@ -112,7 +116,17 @@ def target_for[T](target: type[T]) -> FormTarget[T]: ...
 @overload
 def target_for(target: Mapping[str, Any]) -> FormTarget[dict[str, Any]]: ...
 def target_for(target: type[Any] | Mapping[str, Any]) -> FormTarget[Any]:
-    """The form target for a JSON Schema (as a mapping) or a Python type."""
+    """The form target for a JSON Schema (as a mapping) or a Python type.
+
+    A JSON Schema may come from somebody else: a ``$ref`` to something outside of it is
+    never loaded, and a ``pattern`` that pydantic's regex engine can't compile
+    (look-around, backreferences) isn't checked. Whoever receives the result has to
+    validate it against such patterns.
+
+    Raises:
+        SchemaError: The JSON Schema isn't usable: a ``$ref`` leads nowhere (or outside), a
+            keyword has a value of the wrong type, or a part refers only to itself.
+    """
     if isinstance(target, Mapping):
         return _schema_target(target)
     return _type_target(target)
@@ -158,10 +172,21 @@ def _schema_validator() -> type[Validator]:
 
 
 def _schema_target(schema: Mapping[str, Any]) -> FormTarget[Any]:
-    validator = _schema_validator()(schema, format_checker=format_checker(lenient=False))
+    from promptantic.form.validator import find_errors, schema_validator
+
+    checker = format_checker(lenient=False)
+    validator = schema_validator(_schema_validator(), schema, checker)
 
     def validate(value: Any) -> Any:
-        errors = sorted(validator.iter_errors(value), key=lambda e: list(e.absolute_path))
+        try:
+            errors = sorted(
+                find_errors(validator, value, checker), key=lambda e: list(e.absolute_path)
+            )
+        except SchemaError as exc:
+            raise FormValidationError([Issue(path=(), message=str(exc))]) from exc
+        except Exception as exc:  # e.g. nested too deeply, a number too large for a float
+            msg = f"The value can't be checked ({type(exc).__name__})"
+            raise FormValidationError([Issue(path=(), message=msg)]) from exc
         # one "required" error per missing property, each naming them all: keep each once
         issues = list(
             dict.fromkeys(issue for error in errors for issue in _issues_of(error, schema))
@@ -533,6 +558,12 @@ class _UnmaskedDefaults(GenerateJsonSchema):
             json_schema.setdefault("uniqueItems", False)
         return json_schema
 
+    def json_or_python_schema(self, schema: core_schema.JsonOrPythonSchema) -> JsonSchemaValue:
+        """``pydantic.Secret[...]`` as ``writeOnly``, which pydantic does for ``SecretStr`` only."""
+        result = super().json_or_python_schema(schema)
+        serializer = getattr(schema.get("serialization", {}).get("function"), "__name__", "")
+        return {**result, "writeOnly": True} if serializer == "_serialize_secret" else result
+
 
 def _form_schema(adapter: TypeAdapter[Any]) -> tuple[JsonSchemaValue, list[Any]]:
     """The JSON Schema for a form, and the objects its ``x-members`` are the numbers of."""
@@ -620,4 +651,4 @@ def _type_target(target: type[Any]) -> FormTarget[Any]:
         raise FormValidationError(issues) from problem
 
     schema, members = _form_schema(adapter)
-    return FormTarget(schema=schema, validate_value=validate)
+    return FormTarget(schema=schema, validate_value=validate, python_patterns=True)

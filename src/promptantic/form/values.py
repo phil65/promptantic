@@ -19,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 from urllib.parse import urlsplit
 
 from jsonschema import FormatChecker
+from pydantic_core import SchemaError, SchemaValidator, core_schema
 
 from promptantic.form.nodes import (
     UNSET,
@@ -36,6 +37,8 @@ from promptantic.form.nodes import (
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from promptantic.form.nodes import FormNode, Unset
 
 
@@ -100,6 +103,53 @@ def _formats() -> FormatChecker:
     return format_checker(lenient=True)
 
 
+_CONTROL_CHARACTERS = {
+    code: "\ufffd" for code in (*range(0x20), *range(0x7F, 0xA0)) if chr(code) not in "\t\n"
+}
+
+
+def plain_text(value: object) -> str:
+    """Schema text, a value or a message as text that's safe to show in a terminal.
+
+    Control characters become U+FFFD: neither Textual nor ``print`` filters them, and the
+    terminal would act on an escape sequence in a description instead of showing it.
+    """
+    return str(value).replace("\r\n", "\n").translate(_CONTROL_CHARACTERS)
+
+
+@cache
+def _pattern_check(pattern: str, *, python: bool) -> Callable[[str], object] | None:
+    try:
+        validator = SchemaValidator(core_schema.str_schema(pattern=pattern))
+    except SchemaError:
+        pass
+    else:
+        return validator.isinstance_python
+    if not python:
+        return None
+    try:
+        return re.compile(pattern).search
+    except re.PatternError, OverflowError, RecursionError:
+        return None
+
+
+def matches_pattern(pattern: str, value: str, *, python: bool = False) -> bool | None:
+    r"""Whether ``value`` matches a schema's ``pattern`` (anywhere, like ``re.search``).
+
+    Checked with pydantic's regex engine: it knows ``\p{L}`` and takes linear time for any
+    pattern, while :mod:`re` can take minutes for ``^(a+)+$``. ``None`` if that engine can't
+    compile the pattern (e.g. look-around, backreferences): it isn't checked then.
+
+    Args:
+        pattern: The pattern (JSON Schema's are ECMA-262).
+        value: The text to look at.
+        python: Use :mod:`re` for what the engine doesn't have. Only for patterns that can
+            be trusted to come to an end, i.e. from the user's own code.
+    """
+    check = _pattern_check(pattern, python=python)
+    return None if check is None else bool(check(value))
+
+
 class FieldError(ValueError):
     """Input that can't become a value of the field (e.g. "abc" for a number)."""
 
@@ -127,12 +177,16 @@ def variant_index(node: UnionNode, value: Any) -> int | None:
             if variant.label == tag:
                 return i
     fitting = [i for i, variant in enumerate(variants) if _fits(variant.node, value)]
-    return min(fitting, key=lambda i: _mismatches(variants[i].node, value), default=0)
+    share = max(_MAX_COMPARED // len(variants), 20)
+    return min(fitting, key=lambda i: _mismatches(variants[i].node, value, left=[share]), default=0)
 
 
 def best_fit(node: FormNode, values: list[Any]) -> Any:
-    """The one of ``values`` that is closest to what ``node`` describes (the first of equals)."""
-    return min(values, key=lambda value: _mismatches(node, value))
+    """The one of ``values`` that is closest to what ``node`` describes (the first of equals).
+
+    Without a limit, as the values are from an instance of the user's own class.
+    """
+    return min(values, key=lambda value: _mismatches(node, value, left=[10**9]))
 
 
 type _Mismatches = tuple[int, int, int, int]
@@ -140,11 +194,20 @@ type _Mismatches = tuple[int, int, int, int]
 and keys that are allowed but not declared: from most to least telling."""
 
 
-def _mismatches(node: FormNode, value: Any, *, levels: int = 4) -> _Mismatches:
+_MAX_COMPARED = 5000
+"""Nodes compared with a starting value, to find the variant it belongs to."""
+_NOT_COMPARED = (1_000_000, 0, 0, 0)
+
+
+def _mismatches(node: FormNode, value: Any, *, levels: int = 4, left: list[int]) -> _Mismatches:
     """How far ``value`` is from what ``node`` describes, down to some levels of nesting.
 
-    Limited, as recursive unions would otherwise be compared in all combinations.
+    Limited, as recursive unions would otherwise be compared in all combinations
+    (``left``: how many nodes may be compared, counted down).
     """
+    left[0] -= len(node.variants) if isinstance(node, UnionNode) else 1
+    if left[0] < 0:
+        return _NOT_COMPARED
     if value is None and node.nullable:
         return (0, 0, 0, 0)
     if not _fits(node, value):
@@ -176,8 +239,10 @@ def _mismatches(node: FormNode, value: Any, *, levels: int = 4) -> _Mismatches:
                 parts = [(node.additional, value[key]) for key in extra]
             parts += [(declared[key], value[key]) for key in value if key in declared]
         case UnionNode():
-            found.append(min(_mismatches(v.node, value, levels=levels - 1) for v in node.variants))
-    found += [_mismatches(part, item, levels=levels - 1) for part, item in parts]
+            found.append(
+                min(_mismatches(v.node, value, levels=levels - 1, left=left) for v in node.variants)
+            )
+    found += [_mismatches(part, item, levels=levels - 1, left=left) for part, item in parts]
     kinds, keys, errors, undeclared = map(sum, zip(*found, strict=True))
     return kinds, keys, errors, undeclared
 
@@ -298,17 +363,22 @@ def parse_text(node: StringNode | NumberNode | AnyNode, text: str) -> Any | Unse
                 raise FieldError(msg) from None
 
 
-def field_errors(node: FormNode, value: Any) -> list[str]:  # noqa: PLR0911
+def field_errors(node: FormNode, value: Any, *, python_patterns: bool = False) -> list[str]:  # noqa: PLR0911
     """What's wrong with ``value`` for this field alone (empty when it fits).
 
     Covers the field's own constraints (length, pattern, format, bounds, item and
     key counts, allowed choices); the full document is validated at the end.
+
+    Args:
+        node: The field.
+        value: Its value.
+        python_patterns: See :attr:`FormTarget.python_patterns`.
     """
     if value is None:
         return [] if node.nullable or node.kind in ("null", "any") else ["A value is required"]
     match node:
         case StringNode():
-            return _string_errors(node, value)
+            return _string_errors(node, value, python_patterns)
         case NumberNode():
             return _number_errors(node, value)
         case ChoiceNode():
@@ -344,7 +414,7 @@ def field_errors(node: FormNode, value: Any) -> list[str]:  # noqa: PLR0911
             return []
 
 
-def _string_errors(node: StringNode, value: Any) -> list[str]:
+def _string_errors(node: StringNode, value: Any, python_patterns: bool) -> list[str]:
     if not isinstance(value, str):
         return ["Expected text"]
     if node.meta.extensions.get("decimal"):
@@ -354,12 +424,11 @@ def _string_errors(node: StringNode, value: Any) -> list[str]:
         errors.append(f"At least {node.min_length} character(s)")
     if node.max_length is not None and len(value) > node.max_length:
         errors.append(f"At most {node.max_length} character(s)")
-    if node.pattern is not None:
-        # pydantic's regex engine knows more than Python's, such as \p{L}: not checked here
-        with contextlib.suppress(re.PatternError):
-            if re.search(node.pattern, value) is None:
-                errors.append(f"Must match {node.pattern}")
-    if node.format is not None and not _formats().conforms(value, node.format):
+    if node.pattern is not None and (
+        matches_pattern(node.pattern, value, python=python_patterns) is False
+    ):
+        errors.append(f"Must match {node.pattern}")
+    if node.format is not None and not _conforms(value, node.format):
         errors.append(f"Not a valid {node.format}")
     return errors
 
@@ -401,27 +470,42 @@ def _decimal_limits(node: StringNode) -> dict[str, Decimal]:
     return {key: bound for key, bound in bounds.items() if not bound.is_nan()}
 
 
+def _conforms(value: str, format_: str) -> bool:
+    try:
+        return _formats().conforms(value, format_)
+    except RecursionError, OverflowError:  # `regex`: a pattern `re` can't compile
+        return False
+
+
 def _number_errors(node: NumberNode, value: Any) -> list[str]:
     if isinstance(value, bool) or not isinstance(value, int | float):
         return ["Expected a number"]
     errors = []
-    if node.integer and not float(value).is_integer():
+    if node.integer and isinstance(value, float) and not value.is_integer():
         errors.append("Must be a whole number")
     if node.minimum is not None and value < node.minimum:
-        errors.append(f"At least {node.minimum:g}")
+        errors.append(f"At least {_number(node.minimum)}")
     if node.maximum is not None and value > node.maximum:
-        errors.append(f"At most {node.maximum:g}")
+        errors.append(f"At most {_number(node.maximum)}")
     if node.exclusive_minimum is not None and value <= node.exclusive_minimum:
-        errors.append(f"More than {node.exclusive_minimum:g}")
+        errors.append(f"More than {_number(node.exclusive_minimum)}")
     if node.exclusive_maximum is not None and value >= node.exclusive_maximum:
-        errors.append(f"Less than {node.exclusive_maximum:g}")
+        errors.append(f"Less than {_number(node.exclusive_maximum)}")
     if node.multiple_of and not _is_multiple(value, node.multiple_of):
-        errors.append(f"A multiple of {node.multiple_of:g}")
+        errors.append(f"A multiple of {_number(node.multiple_of)}")
     return errors
 
 
+def _number(value: float) -> str:
+    try:
+        return f"{value:g}"
+    except OverflowError:  # an integer too large for a float
+        return str(value)
+
+
 def _is_multiple(value: float, step: float) -> bool:
-    if not math.isfinite(value):  # a starting value: the final validation decides
+    try:
+        quotient = value / step
+        return math.isclose(quotient, round(quotient), abs_tol=1e-9)
+    except OverflowError, ValueError:  # too large for a float, or NaN: left to the final validation
         return True
-    quotient = value / step
-    return math.isclose(quotient, round(quotient), abs_tol=1e-9)

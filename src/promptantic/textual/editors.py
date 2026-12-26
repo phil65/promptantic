@@ -3,6 +3,10 @@
 Every editor shows its field, checks it while the user types (the field's own
 constraints, from :func:`~promptantic.form.field_errors`), and gives its current
 value (:meth:`Editor.get_value`). The whole value is validated on submit.
+
+A schema may come from somebody else (e.g. an agent's request). Its texts are shown as
+they are, never parsed as Textual markup (:func:`_content`), and nested parts are only
+built when they're needed (:meth:`Editor.child_editor`): a schema can contain itself.
 """
 
 from enum import Enum
@@ -10,7 +14,9 @@ import math
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
 from rich.highlighter import Highlighter
+from rich.text import Text
 from textual.containers import Horizontal, Vertical
+from textual.content import Content
 from textual.events import Paste  # noqa: TC002  # Textual reads the signatures of handlers
 from textual.widget import Widget
 from textual.widgets import Button, Collapsible, Input, Label, Select, SelectionList, Static, Switch
@@ -33,6 +39,7 @@ from promptantic.form import (
     field_errors,
     format_text,
     parse_text,
+    plain_text,
     variant_index,
 )
 
@@ -40,7 +47,6 @@ from promptantic.form import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from rich.text import Text
     from textual.app import ComposeResult
 
     from promptantic.form import FormNode
@@ -83,6 +89,21 @@ def _variant_names(variant: Variant) -> set[str]:
     return names
 
 
+_OPEN_SECTIONS = 50
+"""Nested sections a form builds by itself; further ones are built when opened."""
+_OPEN_DEPTH = 10
+"""How deep these may be nested (Textual gets very slow with deep nesting)."""
+_OPEN_FIELDS = 200
+"""Fields in these sections (Textual needs some milliseconds for each)."""
+_MAX_ROWS = 200
+"""Entries of a list or map with an editor each. Longer ones are edited as JSON."""
+
+
+def _content(text: object) -> Content:
+    """Text from the schema or a message for a widget, which would parse a ``str`` as markup."""
+    return Content(plain_text(text))
+
+
 class Editor(Widget):
     """Base of all editors: a node, its path in the value, and an error line."""
 
@@ -107,6 +128,10 @@ class Editor(Widget):
         self.path = path
         self.initial = initial
         self._register = register
+        # these two count in the outermost editor
+        self.python_patterns = False  # see FormTarget.python_patterns
+        self._sections = 0  # built so far
+        self._fields_built = 0  # in these sections
 
     def on_mount(self) -> None:
         self._register(self.path, self)
@@ -142,7 +167,7 @@ class Editor(Widget):
 
     def show_errors(self, messages: list[str]) -> None:
         errors = self.query_children(".pa-errors").first(Static)
-        errors.update("\n".join(messages))
+        errors.update(_content("\n".join(messages)))
         errors.set_class(not messages, "-empty")
 
     def check(self) -> None:
@@ -152,7 +177,74 @@ class Editor(Widget):
         except FieldError as exc:
             self.show_errors([str(exc)])
             return
-        self.show_errors([] if value is UNSET else field_errors(self.node, value))
+        python = self._enclosing_editors()[-1].python_patterns
+        self.show_errors(
+            [] if value is UNSET else field_errors(self.node, value, python_patterns=python)
+        )
+
+    def _enclosing_editors(self) -> list[Editor]:
+        """This editor and those it's part of, up to the outermost one."""
+        return [widget for widget in self.ancestors_with_self if isinstance(widget, Editor)]
+
+    def child_editor(
+        self,
+        node: FormNode,
+        path: Path,
+        initial: Any,
+        *,
+        required: bool = True,
+        opened: bool = False,
+    ) -> Editor:
+        """The editor for a part of this one (when composing, or later when mounted).
+
+        A section that doesn't have to be built yet becomes a :class:`ClosedEditor`: one
+        that isn't part of the starting value, inside a section with the same fields (the
+        schema contains itself), and all beyond :data:`_OPEN_SECTIONS` or
+        :data:`_OPEN_DEPTH`.
+
+        Args:
+            node: The part's node.
+            path: Its path in the value.
+            initial: Its starting value, or :data:`UNSET`.
+            required: Whether the value must have this part. An optional object without
+                a starting value starts switched off.
+            opened: The user asked for this part: build it in any case.
+        """
+        given = initial is not UNSET
+        if not given:
+            initial = node.meta.default
+        optional = not required and initial is UNSET
+        match node:
+            case ObjectNode() if not node.is_map:
+                off = (node.nullable or optional) and not isinstance(initial, dict)
+                section = not off
+            case TupleNode():
+                section = True
+            case _:
+                section = False
+        if section and not opened and not self._builds_section(node, given=given):
+            return ClosedEditor(node, path, initial, self._register)
+        editor = make_editor(node, path, initial, self._register)
+        if isinstance(editor, ObjectEditor):
+            editor.optional = optional
+        return editor
+
+    def _builds_section(self, node: FormNode, *, given: bool) -> bool:
+        editors = self._enclosing_editors()
+        if not given and isinstance(node, ObjectNode):
+            names = [prop.name for prop in node.properties]
+            for editor in editors:
+                if isinstance(editor, ObjectEditor) and names == editor.names:
+                    return False
+        if len(editors) > _OPEN_DEPTH:
+            return False
+        outermost = editors[-1]
+        fields = len(node.properties) if isinstance(node, ObjectNode) else 1
+        if outermost._fields_built + fields > _OPEN_FIELDS:
+            return False
+        outermost._sections += 1
+        outermost._fields_built += fields
+        return outermost._sections <= _OPEN_SECTIONS
 
 
 def make_editor(  # noqa: PLR0911
@@ -162,6 +254,19 @@ def make_editor(  # noqa: PLR0911
     if initial is UNSET:
         initial = node.meta.default
     match node:
+        case ArrayNode() | ObjectNode(is_map=True) if (
+            isinstance(initial, list | dict) and len(initial) > _MAX_ROWS
+        ):
+            editor = TextEditor(AnyNode(node.meta, node.nullable), path, initial, register)
+            item = node.items if isinstance(node, ArrayNode) else node.additional
+            plain = isinstance(item, StringNode | NumberNode | BooleanNode | ChoiceNode)
+            editor.masked = (
+                not plain
+                or (isinstance(item, StringNode) and item.secret)
+                or item.meta.write_only
+                or node.meta.write_only
+            )
+            return editor
         case StringNode() | NumberNode() | AnyNode():
             return TextEditor(node, path, initial, register)
         case BooleanNode():
@@ -205,18 +310,21 @@ def _hint(node: FormNode) -> str:
             return ""
 
 
-class _ShowLineBreaks(Highlighter):
-    """An input has one line: line breaks in its value are shown as a character."""
+class _ShowControls(Highlighter):
+    """An input has one line: line breaks in its value are shown as a character.
+
+    So are control characters (it has a value, not a text to clean).
+    """
 
     def highlight(self, text: Text) -> None:
-        text.plain = text.plain.replace("\n", "↵")
+        text.plain = plain_text(text.plain).replace("\n", "↵")
 
 
 class _Input(Input):
     """An input that keeps all lines of a pasted text (Textual's keeps the first one)."""
 
     def __init__(self, value: str, *, is_json: bool = False, **kwargs: Any) -> None:
-        super().__init__(value, highlighter=_ShowLineBreaks(), compact=True, **kwargs)
+        super().__init__(value, highlighter=_ShowControls(), compact=True, **kwargs)
         self.is_json = is_json
 
     def _on_paste(self, event: Paste) -> None:
@@ -231,6 +339,8 @@ class TextEditor(Editor):
     """Typed input: text, numbers, or free JSON."""
 
     node: StringNode | NumberNode | AnyNode
+    masked = False
+    """Shown as a secret (a long list whose items have secrets, or may have some)."""
 
     def compose(self) -> ComposeResult:
         node = self.node
@@ -242,8 +352,12 @@ class TextEditor(Editor):
             self._initial_text,
             is_json=isinstance(node, AnyNode)
             or (isinstance(node, StringNode) and node.content_media_type == "application/json"),
-            placeholder=_hint(node),
-            password=isinstance(node, StringNode) and node.secret,
+            placeholder=plain_text(_hint(node)),
+            password=(
+                self.masked
+                or node.meta.write_only
+                or (isinstance(node, StringNode) and node.secret)
+            ),
             type=input_type,
         )
         yield self.errors_widget()
@@ -291,6 +405,11 @@ class BooleanEditor(Editor):
         return self.query_one(Switch).value
 
 
+def _options(labels: list[str]) -> list[tuple[Text, int]]:
+    """Options of a select, by index (as ``Text``: its type-to-search ignores ``Content``)."""
+    return [(Text(plain_text(label)), i) for i, label in enumerate(labels)]
+
+
 class ChoiceEditor(Editor):
     """A select of the allowed values; just the value when there's only one (``const``)."""
 
@@ -299,12 +418,12 @@ class ChoiceEditor(Editor):
     def compose(self) -> ComposeResult:
         choices = self.node.choices
         if self.node.fixed:
-            yield Label(choices[0].label, classes="pa-fixed")
+            yield Label(_content(choices[0].label), classes="pa-fixed")
         else:
             values = [choice.value for choice in choices]
             index = values.index(self.initial) if self.initial in values else Select.NULL
             yield Select(
-                [(choice.label, i) for i, choice in enumerate(choices)],
+                _options([choice.label for choice in choices]),
                 value=index,
                 prompt="(none)" if self.node.nullable else "Select…",
                 compact=True,
@@ -333,7 +452,8 @@ class MultiChoiceEditor(Editor):
         items = cast("ChoiceNode", self.node.items)
         selected = self.initial if isinstance(self.initial, list) else []
         yield SelectionList[int](*[
-            (choice.label, i, choice.value in selected) for i, choice in enumerate(items.choices)
+            (_content(choice.label), i, choice.value in selected)
+            for i, choice in enumerate(items.choices)
         ])
         yield self.errors_widget()
 
@@ -381,31 +501,31 @@ class ListEditor(Editor):
             if isinstance(self.node, TupleNode):
                 for i, position in enumerate(self.node.positions):
                     value = initial[i] if i < len(initial) else UNSET
-                    yield make_editor(position, (*self.path, i), value, self._register)
+                    yield self.child_editor(position, (*self.path, i), value)
                 if self.node.rest is not None:
                     fixed = len(self.node.positions)
                     for i, value in enumerate(initial[fixed:], start=fixed):
-                        yield self._row(value, i)
+                        yield self._row(value, i, opened=False)
             else:
                 for i, value in enumerate(initial):
-                    yield self._row(value, i)
+                    yield self._row(value, i, opened=False)
         if isinstance(self.node, ArrayNode) or self.node.rest is not None:
             yield Button("+ Add", classes="pa-add", compact=True)
         yield self.errors_widget()
 
-    def _row(self, value: Any, index: int) -> _Row:
+    def _row(self, value: Any, index: int, *, opened: bool) -> _Row:
         """A row that can be removed; ``index``: its place in the value."""
         item_node = self.node.items if isinstance(self.node, ArrayNode) else self.node.rest
         assert item_node is not None
-        editor = make_editor(item_node, (*self.path, index), value, self._register)
-        if isinstance(editor, ObjectEditor):
+        editor = self.child_editor(item_node, (*self.path, index), value, opened=opened)
+        if isinstance(editor, ObjectEditor | ClosedEditor):
             editor.heading = f"#{index + 1}"  # rather than the item schema's (class) name
         editor.add_class("pa-entry")
         return _Row(editor, Button("✕", classes="pa-remove", compact=True))
 
     def _renumber(self) -> None:
         for i, editor in enumerate(self._editors()):
-            if isinstance(editor, ObjectEditor) and isinstance(editor.parent, _Row):
+            if isinstance(editor, ObjectEditor | ClosedEditor) and isinstance(editor.parent, _Row):
                 title = f"#{i + 1}"
                 editor.heading = title
                 for collapsible in editor.query_children(Collapsible):
@@ -457,7 +577,7 @@ class ListEditor(Editor):
         event.stop()
         if event.button.has_class("pa-add"):
             rows = self.query_children(".pa-rows").first(Vertical)
-            await rows.mount(self._row(UNSET, len(self._editors())))
+            await rows.mount(self._row(UNSET, len(self._editors()), opened=True))
         elif event.button.has_class("pa-remove") and isinstance(event.button.parent, _Row):
             await event.button.parent.remove()
             self._renumber()
@@ -478,14 +598,14 @@ class MapEditor(Editor):
         with Vertical(classes="pa-rows"):
             if isinstance(self.initial, dict):
                 for key, value in self.initial.items():
-                    yield self._row(str(key), value)
+                    yield self._row(str(key), value, opened=False)
         yield Button("+ Add", classes="pa-add", compact=True)
         yield self.errors_widget()
 
-    def _row(self, key: str, value: Any) -> _Row:
+    def _row(self, key: str, value: Any, *, opened: bool) -> _Row:
         value_node = self.node.additional
         assert value_node is not None  # is_map
-        editor = make_editor(value_node, (*self.path, key), value, self._register)
+        editor = self.child_editor(value_node, (*self.path, key), value, opened=opened)
         editor.add_class("pa-entry")
         return _Row(
             _Input(key, placeholder="key", classes="pa-key"),
@@ -530,7 +650,12 @@ class MapEditor(Editor):
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
         if event.button.has_class("pa-add"):
-            await self.query_children(".pa-rows").first(Vertical).mount(self._row("", UNSET))
+            await (
+                self
+                .query_children(".pa-rows")
+                .first(Vertical)
+                .mount(self._row("", UNSET, opened=True))
+            )
         elif event.button.has_class("pa-remove") and isinstance(event.button.parent, _Row):
             await event.button.parent.remove()
 
@@ -539,8 +664,9 @@ class ObjectEditor(Editor):
     """Named fields; nested objects fold (the outermost one doesn't).
 
     Fields with only one possible value (``const``, e.g. a union's discriminator) aren't
-    shown; their value is still part of the result. An object that may be ``null``
-    starts with a switch: off means ``null``, on shows its fields.
+    shown; their value is still part of the result. An object that may be ``null``, or
+    is optional without a starting value, starts with a switch: off means ``null`` or no
+    value, on shows its fields. They're built when it's switched on for the first time.
     """
 
     node: ObjectNode
@@ -548,6 +674,8 @@ class ObjectEditor(Editor):
     """Show as a folding section (off at the root and for a union's chosen variant)."""
     heading: str | None = None
     """Title of the folding section (the field's label, set by the containing object)."""
+    optional = False
+    """The value may be left out (set by the containing editor)."""
 
     DEFAULT_CSS = """
     ObjectEditor .pa-field { height: auto; margin: 0 0 1 0; }
@@ -559,18 +687,27 @@ class ObjectEditor(Editor):
     ObjectEditor .pa-fields.-off { display: none; }
     """
 
+    @property
+    def names(self) -> list[str]:
+        """The names of the object's fields."""
+        return [prop.name for prop in self.node.properties]
+
+    @property
+    def _switched(self) -> bool:
+        return self.node.nullable or self.optional
+
     def compose(self) -> ComposeResult:
         self._editors: dict[str, Editor] = {}
-        enabled = not self.node.nullable or isinstance(self.initial, dict)
-        if self.node.nullable:
+        enabled = not self._switched or isinstance(self.initial, dict)
+        self._built = enabled
+        if self._switched:
             with Horizontal(classes="pa-toggle"):
                 yield Switch(value=enabled, classes="pa-enabled")
-                yield Label(self.heading or self.node.meta.title or "Fill in")
-        fields = Vertical(*self._fields(), classes="pa-fields")
+                yield Label(_content(self.heading or self.node.meta.title or "Fill in"))
+        fields = Vertical(*(self._fields() if enabled else ()), classes="pa-fields")
         fields.set_class(not enabled, "-off")
-        if self.path and self.fold and not self.node.nullable:
-            with Collapsible(title=self.heading or self.node.meta.title or "", collapsed=False):
-                yield fields
+        if self.path and self.fold and not self._switched:
+            yield _section(self.heading or self.node.meta.title or "", fields, collapsed=False)
         else:
             yield fields
         yield self.errors_widget()
@@ -581,8 +718,11 @@ class ObjectEditor(Editor):
         for prop in self.node.properties:
             if prop.node.meta.read_only:
                 continue
-            editor = make_editor(
-                prop.node, (*self.path, prop.name), initial.get(prop.name, UNSET), self._register
+            editor = self.child_editor(
+                prop.node,
+                (*self.path, prop.name),
+                initial.get(prop.name, UNSET),
+                required=prop.required,
             )
             editor.can_leave_out = can_be_left_out(prop.node, required=prop.required)
             self._editors[prop.name] = editor
@@ -592,18 +732,18 @@ class ObjectEditor(Editor):
                 continue
             label = f"{prop.label}{' *' if prop.required else ''}"
             parts: list[Widget] = []
-            if isinstance(editor, ObjectEditor):
+            if isinstance(editor, ObjectEditor | ClosedEditor):
                 editor.heading = label  # its section (or switch) carries the label
             else:
-                parts.append(Label(label, classes="pa-label"))
+                parts.append(Label(_content(label), classes="pa-label"))
             if description := prop.node.meta.description:
-                parts.append(Static(description, classes="pa-help"))
+                parts.append(Static(_content(description), classes="pa-help"))
             parts.append(editor)
             widgets.append(Vertical(*parts, classes="pa-field"))
         return widgets
 
     def _enabled(self) -> bool:
-        if not self.node.nullable:
+        if not self._switched:
             return True
         return self.query_children(".pa-toggle").first().query_children(Switch).first().value
 
@@ -625,7 +765,7 @@ class ObjectEditor(Editor):
 
     def get_value(self) -> Any | Unset:
         if not self._enabled():
-            return None
+            return None if self.node.nullable else UNSET
         result: dict[str, Any] = {}
         if self.node.additional is not None and isinstance(self.initial, dict):
             # free keys allowed: keep the extra starting values (no editor for them)
@@ -641,11 +781,15 @@ class ObjectEditor(Editor):
                     result[prop.name] = self.initial[prop.name]
         return result
 
-    def on_switch_changed(self, event: Switch.Changed) -> None:
+    async def on_switch_changed(self, event: Switch.Changed) -> None:
         if not event.switch.has_class("pa-enabled"):
             return
         event.stop()
-        self.query_children(".pa-fields").first().set_class(not event.value, "-off")
+        fields = self.query_children(".pa-fields").first()
+        fields.set_class(not event.value, "-off")
+        if event.value and not self._built:
+            self._built = True
+            await fields.mount(*self._fields())
 
 
 class UnionEditor(Editor):
@@ -659,7 +803,7 @@ class UnionEditor(Editor):
         index = self._initial_variant()
         self._shown: int | None = index if isinstance(index, int) else None
         yield Select(
-            [(variant.label, i) for i, variant in enumerate(variants)],
+            _options([variant.label for variant in variants]),
             value=index,
             allow_blank=self.node.nullable,
             prompt="(none)",
@@ -667,7 +811,7 @@ class UnionEditor(Editor):
         )
         with Vertical(classes="pa-variant"):
             if isinstance(index, int):
-                yield self._variant_editor(index, self.initial)
+                yield self._variant_editor(index, self.initial, opened=False)
         yield self.errors_widget()
 
     def _initial_variant(self) -> int | Any:
@@ -729,11 +873,66 @@ class UnionEditor(Editor):
         holder = self.query_children(".pa-variant").first(Vertical)
         await holder.remove_children()
         if isinstance(event.value, int):
-            await holder.mount(self._variant_editor(event.value, UNSET))
+            await holder.mount(self._variant_editor(event.value, UNSET, opened=True))
 
-    def _variant_editor(self, index: int, initial: Any) -> Editor:
-        editor = make_editor(self.node.variants[index].node, self.path, initial, self._register)
+    def _variant_editor(self, index: int, initial: Any, *, opened: bool) -> Editor:
+        variant = self.node.variants[index]
+        editor = self.child_editor(variant.node, self.path, initial, opened=opened)
         if isinstance(editor, ObjectEditor):
             editor.fold = False  # the select above already names it
+        elif isinstance(editor, ClosedEditor):
+            editor.heading = variant.label
         editor.can_leave_out = self.can_leave_out
         return editor
+
+
+class ClosedEditor(Editor):
+    """A closed section whose editor is built when the user opens it.
+
+    Until then its value is the starting value.
+    """
+
+    node: ObjectNode | TupleNode
+    heading: str | None = None
+    """Title of the section (see :attr:`ObjectEditor.heading`)."""
+
+    DEFAULT_CSS = "ClosedEditor Collapsible { padding-left: 1; }"
+
+    _editor: Editor | None = None
+
+    def compose(self) -> ComposeResult:
+        self._holder = Vertical(classes="pa-fields")
+        self._holder.styles.height = "auto"
+        yield _section(
+            self.heading or self.node.meta.title or "Fill in", self._holder, collapsed=True
+        )
+        yield self.errors_widget()
+
+    async def on_collapsible_expanded(self, event: Collapsible.Expanded) -> None:
+        if event.collapsible.parent is not self or self._editor is not None:
+            return
+        event.stop()
+        editor = self.child_editor(self.node, self.path, self.initial, opened=True)
+        if isinstance(editor, ObjectEditor):
+            editor.fold = False  # it's in this section
+        self._editor = editor
+        await self._holder.mount(editor)
+
+    def get_value(self) -> Any | Unset:
+        if self._editor is not None:
+            return self._editor.get_value()
+        return self.initial
+
+    def child_editors(self) -> list[Editor]:
+        return [] if self._editor is None else [self._editor]
+
+    def _handles(self, part: str | int) -> bool:
+        return self._editor is not None and self._editor._handles(part)
+
+    def resolve(self, path: Path) -> Resolved:
+        return self if self._editor is None else self._editor.resolve(path)
+
+
+def _section(title: str, body: Widget, *, collapsed: bool) -> Collapsible:
+    # Collapsible takes Content too, only its annotation doesn't say so
+    return Collapsible(body, title=cast("str", _content(title)), collapsed=collapsed)

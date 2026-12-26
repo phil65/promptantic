@@ -12,6 +12,7 @@ import math
 from typing import TYPE_CHECKING, Any
 
 from prompt_toolkit import PromptSession
+from prompt_toolkit.clipboard import InMemoryClipboard
 from prompt_toolkit.history import DummyHistory
 from prompt_toolkit.validation import ValidationError as PromptValidationError, Validator
 
@@ -28,6 +29,7 @@ from promptantic.form import (
     NullNode,
     NumberNode,
     ObjectNode,
+    SchemaError,
     StringNode,
     TupleNode,
     UnionNode,
@@ -37,6 +39,7 @@ from promptantic.form import (
     field_errors,
     format_text,
     parse_text,
+    plain_text,
     starting_value,
     target_for,
     variant_index,
@@ -52,6 +55,9 @@ if TYPE_CHECKING:
     from promptantic.form.nodes import Unset
 
 
+_MAX_UNASKED = 10_000
+"""Parts of a value that are filled in without a question (``const``, ``null``) in a row."""
+
 _YES = ("y", "yes", "j", "ja", "true", "1")
 _NO = ("n", "no", "nein", "false", "0")
 
@@ -64,12 +70,22 @@ async def fill_sequential(
     session: PromptSession[str] | None = None,
     echo: Callable[[str], None] = print,
 ) -> Any:
-    """Ask for every field in turn and return the validated result."""
+    """Ask for every field in turn and return the validated result.
+
+    Raises:
+        FormCancelledError: The user pressed Ctrl-C or Ctrl-D.
+        FormValidationError: The value isn't valid, and there was nothing to ask for.
+        SchemaError: The schema isn't usable, or only fits values without end.
+    """
     form_target = target if isinstance(target, FormTarget) else target_for(target)
-    asker = _Asker(session or PromptSession(), echo)
+
+    def say(text: str) -> None:
+        echo(plain_text(text))
+
+    asker = _Asker(session or PromptSession(), say, python_patterns=form_target.python_patterns)
     root = build_form(form_target.schema)
     if heading := title or form_target.title:
-        echo(heading)
+        say(heading)
     value: Any = starting_value(initial)
     while True:
         asker.rounds += 1
@@ -77,25 +93,37 @@ async def fill_sequential(
             value = await asker.ask(root, "", value, required=True, depth=0)
         except EOFError, KeyboardInterrupt:  # Ctrl-D / Ctrl-C
             raise FormCancelledError from None
+        except RecursionError:  # e.g. a required field with the object itself
+            raise SchemaError("The form contains itself, there's no end to it") from None
         try:
             return form_target.validate({} if value is UNSET else value)
         except FormValidationError as exc:
-            echo("Please fix:")
+            if not asker.asked:  # e.g. only constants: another round would be the same
+                raise
+            say("Please fix:")
             for issue in exc.issues:
                 where = ".".join(map(str, issue.path)) or "value"
-                echo(f"  {where}: {issue.message}")
+                say(f"  {where}: {issue.message}")
 
 
 class _Asker:
-    def __init__(self, session: PromptSession[str], echo: Callable[[str], None]) -> None:
+    def __init__(
+        self, session: PromptSession[str], echo: Callable[[str], None], *, python_patterns: bool
+    ) -> None:
         self.session = session
         self.rounds = 0
         """How often the form was asked: after an error, entries can be removed, too."""
         self.echo = echo
+        self.python_patterns = python_patterns
+        self.asked = False
+        self._unasked = 0
 
     async def ask(  # noqa: PLR0911
         self, node: FormNode, label: str, initial: Any, *, required: bool, depth: int
     ) -> Any | Unset:
+        self._unasked += 1
+        if self._unasked > _MAX_UNASKED:  # e.g. `items: {const: 1}, minItems: 1e9`
+            raise SchemaError("The form has too many parts that aren't asked for")
         if initial is UNSET:
             initial = node.meta.default
         match node:
@@ -116,7 +144,7 @@ class _Asker:
             case ObjectNode() if node.is_map:
                 return await self._map(node, label, initial, depth)
             case ObjectNode():
-                return await self._object(node, label, initial, depth)
+                return await self._object(node, label, initial, required=required, depth=depth)
             case UnionNode():
                 return await self._union(node, label, initial, required=required, depth=depth)
 
@@ -132,6 +160,8 @@ class _Asker:
 
         A secret's default is shown masked.
         """
+        self.asked = True
+        self._unasked = 0
         masked = " [********]" if secret else f" [{default}]"
         shown = "" if default == "" else masked
 
@@ -184,11 +214,18 @@ class _Asker:
                 if not allow_empty:
                     raise FieldError("A value is required")
                 return
-            if errors := field_errors(node, value):
+            if errors := field_errors(node, value, python_patterns=self.python_patterns):
                 raise FieldError("; ".join(errors))
 
-        secret = isinstance(node, StringNode) and node.secret
-        text = await self._prompt(label, default=default, validator=check, secret=secret)
+        secret = node.meta.write_only or (isinstance(node, StringNode) and node.secret)
+        app = self.session.app
+        clipboard = app.clipboard  # what ctrl+u cuts can be pasted at the next prompts
+        if secret:
+            app.clipboard = InMemoryClipboard()
+        try:
+            text = await self._prompt(label, default=default, validator=check, secret=secret)
+        finally:
+            app.clipboard = clipboard
         value = parse(text)
         return None if value is UNSET and node.nullable and required else value
 
@@ -332,11 +369,15 @@ class _Asker:
             )
         return None if not result and _null_when_empty(node, initial) else result
 
-    async def _object(self, node: ObjectNode, label: str, initial: Any, depth: int) -> Any:
-        if node.nullable and not await self._confirm(
+    async def _object(
+        self, node: ObjectNode, label: str, initial: Any, *, required: bool, depth: int
+    ) -> Any | Unset:
+        # an optional object is asked for first: it may contain itself without end
+        optional = node.nullable or (not required and initial is UNSET)
+        if optional and not await self._confirm(
             f"Fill in {label or 'this'}", default=isinstance(initial, dict)
         ):
-            return None
+            return None if node.nullable else UNSET
         if label:
             self.echo(f"{label}:")
         values = initial if isinstance(initial, dict) else {}

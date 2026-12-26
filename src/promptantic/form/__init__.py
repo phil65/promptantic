@@ -40,6 +40,7 @@ from promptantic.form.values import (
     format_text,
     initial_value,
     parse_text,
+    plain_text,
     variant_index,
 )
 
@@ -74,6 +75,7 @@ __all__ = [
     "format_text",
     "initial_value",
     "parse_text",
+    "plain_text",
     "starting_value",
     "target_for",
     "variant_index",

@@ -452,6 +452,48 @@ async def test_tuples_of_older_drafts(form: Any) -> None:
         target_for(schema).validate({"cmd": ["resize", 80]})
 
 
+async def test_generic_secret_values_are_not_shown() -> None:
+    class Config(BaseModel):
+        token: Secret[str] = Secret("default-token")
+        pin: Secret[int] = Secret(1234)
+        other: Secret[str] | None = Secret("other-token")
+
+    shown: list[str] = []
+    with create_pipe_input() as pipe:
+        pipe.send_text("\n" * 20)
+        session: PromptSession[str] = PromptSession(input=pipe, output=DummyOutput())
+        original = session.prompt_async
+
+        async def prompt_async(message: Any, **kwargs: Any) -> str:
+            shown.append(f"{message} {kwargs.get('is_password')}")
+            return await original(message, **kwargs)
+
+        session.prompt_async = prompt_async  # ty: ignore[invalid-assignment]
+        form = fill_sequential(Config, session=session, echo=shown.append)
+        assert await asyncio.wait_for(form, timeout=10) == Config()
+    assert not any(value in "".join(shown) for value in ("default-token", "1234", "other-token"))
+    masked = [line for line in shown if "[********]" in line]
+    assert len(masked) == len(Config.model_fields)
+    assert all("True" in line for line in masked)
+
+
+async def test_generic_secret_inputs_are_masked() -> None:
+    pytest.importorskip("textual")
+    from textual.widgets import Input
+
+    from promptantic.textual import FormApp
+
+    class Config(BaseModel):
+        name: str = "ada"
+        token: Secret[str] = Secret("default-token")
+        pin: Secret[int] = Secret(1234)
+
+    app = FormApp(target_for(Config))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        assert [field.password for field in app.query(Input)] == [False, True, True]
+
+
 class Priority(Enum):
     LOW = 1
     HIGH = 2

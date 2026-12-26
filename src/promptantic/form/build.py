@@ -16,7 +16,7 @@ from typing import TYPE_CHECKING, Any, cast
 
 from schemez.jsonschema_utils import (
     JsonSchema,
-    SchemaError,
+    SchemaError as UnusableSchemaError,
     const_value,
     create_resolver,
     is_null_schema,
@@ -25,6 +25,7 @@ from schemez.jsonschema_utils import (
     schema_types,
 )
 
+from promptantic.exceptions import SchemaError
 from promptantic.form.nodes import (
     UNSET,
     AnyNode,
@@ -45,6 +46,8 @@ from promptantic.form.nodes import (
 
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
     from referencing._core import Resolver
 
     from promptantic.form.nodes import FormNode
@@ -77,21 +80,27 @@ _ANNOTATIONS = frozenset({
 def build_form(schema: JsonSchema) -> FormNode:
     """The form tree for ``schema`` (nested parts are built on first access).
 
+    A nested part that can't be built becomes an :class:`AnyNode` (entered as JSON).
+
     Raises:
         SchemaError: The schema (or a ``$ref`` in it) can't be resolved.
     """
-    return _node(schema, create_resolver(schema))
+    try:
+        return _node(schema, create_resolver(schema))
+    except (UnusableSchemaError, RecursionError) as exc:
+        raise SchemaError(str(exc)) from exc
 
 
 # --- nodes ---------------------------------------------------------------------------
 
 
 def _meta(schema: Mapping[str, Any]) -> Meta:
+    examples = schema.get("examples")
     return Meta(
-        title=schema.get("title"),
-        description=schema.get("description"),
+        title=_text(schema.get("title")),
+        description=_text(schema.get("description")),
         default=schema.get("default", UNSET),
-        examples=tuple(schema.get("examples", ())),
+        examples=tuple(examples) if isinstance(examples, list | tuple) else (),
         # readOnly, or promptantic's skip_prompt (json_schema_extra): don't ask, keep the default
         read_only=bool(schema.get("readOnly", False) or schema.get("skip_prompt", False)),
         write_only=bool(schema.get("writeOnly", False)),
@@ -100,6 +109,10 @@ def _meta(schema: Mapping[str, Any]) -> Meta:
             key.removeprefix("x-"): value for key, value in schema.items() if key.startswith("x-")
         },
     )
+
+
+def _text(value: Any) -> str | None:
+    return None if value is None else str(value)
 
 
 def _members(schema: Mapping[str, Any], count: int) -> list[int | None]:
@@ -112,9 +125,37 @@ def _label(value: Any) -> str:
     return value if isinstance(value, str) else repr(value)
 
 
+_MAX_MERGED = 1000
+"""Schemas merged for one node. Two that both have the same property give an ``allOf`` of
+them for it: twice as many at every level, if the schema contains itself."""
+
+
 def _node(schema: JsonSchema, resolver: Resolver[Any]) -> FormNode:
+    todo = [schema]
+    for _ in range(_MAX_MERGED):
+        if not todo:
+            break
+        part = todo.pop()
+        todo += part.get("allOf", ()) if isinstance(part, Mapping) else ()
+    else:
+        raise UnusableSchemaError("Too many schemas for one value")
     resolved, resolver = normalize_schema(schema, resolver)
     return _node_from(resolved, resolver)
+
+
+def _part(
+    schema: JsonSchema,
+    resolver: Resolver[Any],
+    build: Callable[[Any, Resolver[Any]], FormNode] = _node,
+) -> FormNode:
+    """The node of a nested part: free JSON if it can't be built.
+
+    Nested parts are built while the form is shown, too late for an exception.
+    """
+    try:
+        return build(schema, resolver)
+    except UnusableSchemaError, RecursionError:
+        return AnyNode(meta=_meta(schema if isinstance(schema, Mapping) else {}))
 
 
 def _node_from(s: dict[str, Any], resolver: Resolver[Any]) -> FormNode:  # noqa: PLR0911
@@ -252,8 +293,8 @@ def _tuple(
     return TupleNode(
         meta=meta,
         nullable=nullable,
-        build_positions=lambda: tuple(_node(p, resolver) for p in positions),
-        build_rest=(lambda: _node(rest_schema, resolver)) if rest_schema is not None else None,
+        build_positions=lambda: tuple(_part(p, resolver) for p in positions),
+        build_rest=(lambda: _part(rest_schema, resolver)) if rest_schema is not None else None,
         allow_extra=allow_extra,
         min_items=min_items,
         max_items=max_items,
@@ -275,13 +316,14 @@ def _array(
         max_items=s.get("maxItems"),
         unique=bool(s.get("uniqueItems", False)),
         allow_duplicates=s.get("uniqueItems") is False,
-        build_items=lambda: _node(items, resolver),
+        build_items=lambda: _part(items, resolver),
     )
 
 
 def _object(s: dict[str, Any], meta: Meta, nullable: bool, resolver: Resolver[Any]) -> ObjectNode:
     properties: Mapping[str, JsonSchema] = s.get("properties", {})
-    required = set(s.get("required", ()))
+    names = s.get("required", ())
+    required = set() if isinstance(names, bool) else set(names)
     additional = s.get("additionalProperties", UNSET)
     patterns: Mapping[str, JsonSchema] = s.get("patternProperties", {})
     match additional:
@@ -298,18 +340,19 @@ def _object(s: dict[str, Any], meta: Meta, nullable: bool, resolver: Resolver[An
         return tuple(
             Property(
                 name=name,
-                node=_node(prop, resolver),
+                node=_part(prop, resolver),
                 required=name in required,
-                title=prop.get("title") if isinstance(prop, Mapping) else None,
+                title=_text(prop.get("title")) if isinstance(prop, Mapping) else None,
             )
             for name, prop in properties.items()
+            if prop is not False  # must not be there
         )
 
     return ObjectNode(
         meta=meta,
         nullable=nullable,
         build_properties=build_properties if properties else None,
-        build_additional=(lambda: _node(extra, resolver)) if extra is not None else None,
+        build_additional=(lambda: _part(extra, resolver)) if extra is not None else None,
         min_properties=s.get("minProperties"),
         max_properties=s.get("maxProperties"),
     )
@@ -350,7 +393,7 @@ def _alternatives(
     consts = [const_value(schema) for schema, _, _ in variants]
     if variants and all(is_const for is_const, _ in consts):
         choices = tuple(
-            Choice(value, schema.get("title") or _label(value), *_members(schema, 1))
+            Choice(value, _text(schema.get("title")) or _label(value), *_members(schema, 1))
             for (_, value), (schema, _, _) in zip(consts, variants, strict=True)
         )
         return ChoiceNode(meta=meta, nullable=nullable, choices=choices)
@@ -362,7 +405,7 @@ def _alternatives(
         return tuple(
             Variant(
                 label=_variant_label(schema, raw, discriminator, mapping),
-                node=_node_from(schema, variant_resolver),
+                node=_part(schema, variant_resolver, _node_from),
             )
             for schema, variant_resolver, raw in variants
         )
