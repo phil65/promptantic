@@ -159,6 +159,21 @@ def initial_value(node: FormNode) -> Any | Unset:
     return node.meta.default
 
 
+def same_json(a: Any, b: Any) -> bool:
+    """Whether two values are the same JSON: ``true`` isn't ``1``, as it is in Python."""
+    match a, b:
+        case list(), list():
+            return len(a) == len(b) and all(map(same_json, a, b, strict=True))
+        case dict(), dict():
+            return a.keys() == b.keys() and all(same_json(a[key], b[key]) for key in a)
+    return isinstance(a, bool) == isinstance(b, bool) and a == b
+
+
+def choice_index(node: ChoiceNode, value: Any) -> int | None:
+    """Which of the node's choices ``value`` is; ``None`` if it's none of them."""
+    return next((i for i, c in enumerate(node.choices) if same_json(c.value, value)), None)
+
+
 def variant_index(node: UnionNode, value: Any) -> int | None:
     """The variant a starting value belongs to; ``None`` for no variant (``null``).
 
@@ -261,7 +276,7 @@ def _fits(node: FormNode, value: Any) -> bool:  # noqa: PLR0911
         case NullNode():
             return value is None
         case ChoiceNode():
-            return value in [choice.value for choice in node.choices]
+            return choice_index(node, value) is not None
         case ArrayNode() | TupleNode():
             return isinstance(value, list)
         case ObjectNode():
@@ -382,8 +397,7 @@ def field_errors(node: FormNode, value: Any, *, python_patterns: bool = False) -
         case NumberNode():
             return _number_errors(node, value)
         case ChoiceNode():
-            allowed = [choice.value for choice in node.choices]
-            return [] if value in allowed else ["Pick one of the options"]
+            return ["Pick one of the options"] if choice_index(node, value) is None else []
         case ArrayNode():
             if not isinstance(value, list):
                 return ["Expected a list"]

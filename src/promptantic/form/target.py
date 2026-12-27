@@ -48,7 +48,7 @@ from promptantic.form.nodes import (
     TupleNode,
     UnionNode,
 )
-from promptantic.form.values import best_fit, format_checker, variant_index
+from promptantic.form.values import best_fit, choice_index, format_checker, variant_index
 
 
 if TYPE_CHECKING:
@@ -578,9 +578,9 @@ def _with_members(node: FormNode, value: Any, members: list[Any]) -> Any:
     """``value`` with the Python objects (``members``) for the JSON values of choices."""
     match node, value:
         case ChoiceNode(), _:
-            for choice in node.choices:
-                if choice.value == value and choice.member is not None:
-                    return members[choice.member]
+            index = choice_index(node, value)
+            if index is not None and (member := node.choices[index].member) is not None:
+                return members[member]
         case ArrayNode(), list():
             return [_with_members(node.items, item, members) for item in value]
         case TupleNode(), list():

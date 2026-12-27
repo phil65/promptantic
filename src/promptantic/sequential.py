@@ -35,6 +35,7 @@ from promptantic.form import (
     UnionNode,
     build_form,
     can_be_left_out,
+    choice_index,
     empty_value,
     field_errors,
     format_text,
@@ -247,7 +248,7 @@ class _Asker:
             return node.choices[0].value
         labels = [choice.label for choice in node.choices]
         index = await self._pick(
-            label, labels, _index_of(node, initial), optional=node.nullable or not required
+            label, labels, choice_index(node, initial), optional=node.nullable or not required
         )
         return (None if node.nullable else UNSET) if index is None else node.choices[index].value
 
@@ -275,7 +276,8 @@ class _Asker:
             self.echo(f"  {i}) {choice.label}")
         values = [c.value for c in items.choices]
         selected = initial if isinstance(initial, list) else []
-        default = ",".join(str(values.index(v) + 1) for v in selected if v in values)
+        indexes = [choice_index(items, value) for value in selected]
+        default = ",".join(str(index + 1) for index in indexes if index is not None)
 
         def parse(text: str) -> list[int]:
             picks = [part.strip() for part in text.split(",") if part.strip()]
@@ -475,11 +477,6 @@ def _null_when_empty(node: FormNode, initial: Any) -> bool:
 
 def _at(values: Any, index: int) -> Any:
     return values[index] if isinstance(values, list | tuple) and index < len(values) else UNSET
-
-
-def _index_of(node: ChoiceNode, value: Any) -> int | None:
-    values = [choice.value for choice in node.choices]
-    return values.index(value) if value in values else None
 
 
 def _parse_pick(text: str, labels: list[str]) -> int | None:

@@ -35,6 +35,7 @@ from promptantic.form.target import (
 from promptantic.form.values import (
     FieldError,
     can_be_left_out,
+    choice_index,
     empty_value,
     field_errors,
     format_text,
@@ -70,6 +71,7 @@ __all__ = [
     "Variant",
     "build_form",
     "can_be_left_out",
+    "choice_index",
     "empty_value",
     "field_errors",
     "format_text",

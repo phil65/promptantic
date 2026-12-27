@@ -672,3 +672,22 @@ def test_a_field_that_is_asked_needs_a_json_schema() -> None:
 
     with pytest.raises(PydanticInvalidForJsonSchema):
         target_for(Task)
+
+
+class Flags(BaseModel):
+    number: Literal[False, 0, True, 1] = 0
+    truth: Literal[0, False, 1, True] = True
+
+
+@FORMS
+async def test_choices_tell_numbers_from_booleans(form: Any) -> None:
+    assert repr(await form(Flags)) == repr(Flags())  # not ==, as True == 1
+    schema = {
+        "type": "object",
+        "properties": {
+            "picks": {"type": "array", "items": {"enum": [0, False, 1, True]}, "uniqueItems": True},
+            "either": {"anyOf": [{"enum": [0, 1]}, {"type": "boolean"}]},
+        },
+    }
+    values = {"picks": [False, 1], "either": True}
+    assert repr(await form(schema, values)) == repr(values)

@@ -35,6 +35,7 @@ from promptantic.form import (
     TupleNode,
     UnionNode,
     can_be_left_out,
+    choice_index,
     empty_value,
     field_errors,
     format_text,
@@ -420,11 +421,10 @@ class ChoiceEditor(Editor):
         if self.node.fixed:
             yield Label(_content(choices[0].label), classes="pa-fixed")
         else:
-            values = [choice.value for choice in choices]
-            index = values.index(self.initial) if self.initial in values else Select.NULL
+            index = choice_index(self.node, self.initial)
             yield Select(
                 _options([choice.label for choice in choices]),
-                value=index,
+                value=Select.NULL if index is None else index,
                 prompt="(none)" if self.node.nullable else "Select…",
                 compact=True,
             )
@@ -450,10 +450,10 @@ class MultiChoiceEditor(Editor):
 
     def compose(self) -> ComposeResult:
         items = cast("ChoiceNode", self.node.items)
-        selected = self.initial if isinstance(self.initial, list) else []
+        initial = self.initial if isinstance(self.initial, list) else []
+        selected = {choice_index(items, value) for value in initial}
         yield SelectionList[int](*[
-            (_content(choice.label), i, choice.value in selected)
-            for i, choice in enumerate(items.choices)
+            (_content(choice.label), i, i in selected) for i, choice in enumerate(items.choices)
         ])
         yield self.errors_widget()
 
