@@ -574,3 +574,20 @@ async def test_optional_values_are_not_replaced_by_a_default() -> None:
     result, lines = await run(Item, ",\n2\n")
     assert result == Item(tags={"b"})
     assert "Please fix:" in lines
+
+
+async def test_a_picked_variant_is_filled_in() -> None:
+    street = {"type": "object", "properties": {"street": {"type": "string"}}}
+    kinds: list[dict[str, Any]] = [
+        {"type": "boolean"},
+        {**street, "required": ["street"]},
+        {"type": "array", "minItems": 1, "items": {"type": "integer"}},
+        {"type": "string"},
+    ]
+    for schema in ({"anyOf": kinds}, {"anyOf": [*kinds, {"type": "null"}]}):
+        form = {"type": "object", "properties": {"x": schema}}
+        # Enter is no answer for the boolean; the others don't ask "Fill in X?" again
+        assert (await run(form, "1\n\ny\n"))[0] == {"x": True}
+        assert (await run(form, "2\nMain\n"))[0] == {"x": {"street": "Main"}}
+        assert (await run(form, "3\n5\nn\n"))[0] == {"x": [5]}
+        assert (await run(form, "4\n\n"))[0] == {}

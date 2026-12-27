@@ -431,7 +431,10 @@ class _Asker:
             return no_value(node, optional=_starts_left_out(initial, required=required))
         # another variant than the starting value's starts empty
         start = initial if index == default else UNSET
-        return await self.ask(variants[index].node, label, start, required=required, depth=depth)
+        variant = variants[index].node
+        # it was picked: no question whether to fill it in, only an input can still stay empty
+        is_input = isinstance(variant, StringNode | NumberNode | AnyNode | ChoiceNode)
+        return await self.ask(variant, label, start, required=required or not is_input, depth=depth)
 
     async def _kept[K](
         self, node: FormNode, label: str, suffix: str, entries: dict[K, Any]
