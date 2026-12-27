@@ -394,7 +394,8 @@ def _alternatives(
 
     if len(variants) == 1:  # "X or null": the variant itself, with the outer labels
         schema, variant_resolver, _ = variants[0]
-        merged = {**schema, **{k: v for k, v in base.items() if k in _ANNOTATIONS}}
+        outer = {k: v for k, v in base.items() if k in _ANNOTATIONS or k.startswith("x-")}
+        merged = {**schema, **outer}
         node = _node_from(merged, variant_resolver)
         return _with_nullable(node, nullable=True) if nullable else node
 

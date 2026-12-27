@@ -373,3 +373,16 @@ def test_pattern_properties() -> None:
     nothing = build(patternProperties={"^S_": False}, additionalProperties=False)
     assert nothing.additional is None
     assert not allows_key(nothing, "S_a")
+
+
+def test_nullable_fields_keep_their_extensions() -> None:
+    class Names(BaseModel):
+        plain: str = Field("", json_schema_extra={"x-completions": ["a", "b"]})
+        nullable: str | None = Field(None, json_schema_extra={"x-completions": ["a", "b"]})
+        union: str | int | None = Field(None, json_schema_extra={"x-completions": ["a", "b"]})
+
+    for prop in form_of(Names).properties:
+        assert prop.node.meta.extensions["completions"] == ["a", "b"]
+    inner = {"type": "string", "x-path": True, "x-order": 1}
+    node = build_form({"anyOf": [inner, {"type": "null"}], "x-order": 2})
+    assert node.meta.extensions == {"path": True, "order": 2}
