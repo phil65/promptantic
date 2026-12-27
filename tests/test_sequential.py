@@ -591,3 +591,60 @@ async def test_a_picked_variant_is_filled_in() -> None:
         assert (await run(form, "2\nMain\n"))[0] == {"x": {"street": "Main"}}
         assert (await run(form, "3\n5\nn\n"))[0] == {"x": [5]}
         assert (await run(form, "4\n\n"))[0] == {}
+
+
+class Emptied(BaseModel):
+    text: str | None = "x"
+    number: int | None = 5
+    flag: bool | None = True
+    size: Literal["s", "-"] | None = "s"
+    picks: set[Literal["a", "b"]] | None = {"a"}
+    kind: int | str | None = 3
+    secret: SecretStr | None = SecretStr("abc")
+
+
+async def test_a_dash_enters_null() -> None:
+    result, _ = await run(Emptied, "-\n" * 7)
+    assert result == Emptied(**dict.fromkeys(Emptied.model_fields))
+    # Enter keeps the values; a kind is picked, and its value asked for
+    assert (await run(Emptied, "\n" * 8))[0] == Emptied()
+    result, _ = await run(Emptied, "\\-\n" + "\n" * 2 + "\\-\n" + "\n" * 4)
+    assert result == Emptied(text="-", size="-")
+
+
+async def test_a_dash_is_text_where_there_is_no_null() -> None:
+    class Item(BaseModel):
+        needed: str = "x"
+        empty: str | None = None
+        dash: str | None = "-"
+        more: str | None = "x"
+        blank: str | None = ""
+
+    # Enter keeps the dash
+    result, _ = await run(Item, "-\n-\n\n\\\\-\n-\n")
+    assert result == Item(needed="-", empty="-", dash="-", more="\\-", blank=None)
+
+
+async def test_the_dash_is_offered_only_for_a_value(monkeypatch: pytest.MonkeyPatch) -> None:
+    messages: list[str] = []
+    prompt_async = PromptSession.prompt_async
+
+    async def spy(self: Any, message: str, **kwargs: Any) -> str:
+        messages.append(message)
+        return await prompt_async(self, message, **kwargs)
+
+    monkeypatch.setattr(PromptSession, "prompt_async", spy)
+
+    class Item(BaseModel):
+        needed: str = "x"
+        empty: str | None = None
+        note: str | None = "x"
+        secret: SecretStr | None = SecretStr("abc")
+
+    await run(Item, "\n" * 4)
+    assert messages == [
+        "Needed [x]: ",
+        "Empty: ",
+        "Note [x] (- for none): ",
+        "Secret [********] (- for none): ",
+    ]

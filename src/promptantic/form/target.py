@@ -9,14 +9,14 @@ Python types with pydantic, which also turns the value into an instance.
 # on Python 3.15+ (PEP 810), a no-op before
 __lazy_modules__ = frozenset({"jsonschema"})
 
-from collections.abc import Iterator, Mapping
+from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 import dataclasses
 from dataclasses import dataclass
 from enum import Enum
-from functools import cache
+from functools import cache, cached_property, partial
 import json
-from typing import TYPE_CHECKING, Any, ClassVar, overload
+from typing import TYPE_CHECKING, Any, ClassVar, cast, overload
 import warnings
 
 from jsonschema import Draft7Validator, Draft202012Validator, validators
@@ -35,7 +35,7 @@ from pydantic import (
 )
 from pydantic.errors import PydanticInvalidForJsonSchema
 from pydantic.json_schema import GenerateJsonSchema
-from pydantic_core import SchemaValidator, to_jsonable_python
+from pydantic_core import SchemaValidator, core_schema, to_jsonable_python
 
 from promptantic.exceptions import SchemaError
 from promptantic.form.build import build_form
@@ -52,13 +52,10 @@ from promptantic.form.values import best_fit, choice_index, format_checker, vari
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from jsonschema.exceptions import ValidationError as JsonSchemaValidationError
     from jsonschema.protocols import Validator
     from pydantic.fields import FieldInfo
     from pydantic.json_schema import JsonSchemaValue
-    from pydantic_core import core_schema
 
     from promptantic.form.nodes import FormNode, Unset
 
@@ -97,10 +94,26 @@ class FormTarget[T]:
     python_patterns: bool = False
     """Check patterns with look-around or backreferences while typing. Only :mod:`re` has
     them, which some patterns keep busy without end: not for schemas from elsewhere."""
+    factories: Sequence[Callable[[FormNode], Any]] = ()
+    """Make the default of a node, by the numbers of ``x-default-factory`` in the schema.
+
+    They raise an error if the factory does, or if the form can't show the value.
+    """
 
     @property
     def title(self) -> str | None:
         return self.schema.get("title")
+
+    def form_schema(self) -> Mapping[str, Any]:
+        """The schema to build a form from, with what the default factories give now.
+
+        Call it once per opened form. Only lists, maps and nullable fields get such a default:
+        others that are empty are left out, and pydantic calls the factory. So is a field whose
+        factory fails, or gives something that the form's value for it wouldn't become again:
+        something without a JSON form, that isn't valid, or that looks like another member of
+        a union.
+        """
+        return _with_factory_defaults(self.schema, self) if self.factories else self.schema
 
     def validate(self, value: Any) -> T:
         """The validated result (a model instance for Python types).
@@ -109,6 +122,26 @@ class FormTarget[T]:
             FormValidationError: With every issue found, not only the first.
         """
         return self.validate_value(value)
+
+
+def _with_factory_defaults(schema: Any, target: FormTarget[Any]) -> Any:
+    if isinstance(schema, list):
+        return [_with_factory_defaults(part, target) for part in schema]
+    if not isinstance(schema, dict):
+        return schema
+    result = {key: _with_factory_defaults(part, target) for key, part in schema.items()}
+    number = schema.get("x-default-factory")
+    if isinstance(number, int) and "default" not in schema:
+        node = build_form({**schema, "$defs": target.schema.get("$defs", {})})
+        is_collection = isinstance(node, ArrayNode) or (
+            isinstance(node, ObjectNode) and node.is_map
+        )
+        if (is_collection or node.nullable) and not node.meta.read_only:
+            with contextlib.suppress(Exception):  # the user's code, or not for a form
+                result["default"] = target.factories[number](node)
+                # it's a value, also if it's empty: without it, the factory is called again
+                result["x-filled-in"] = "factory"
+    return result
 
 
 @overload
@@ -480,6 +513,25 @@ def _unless_skipped[T: Mapping[str, Any]](
         return {}
 
 
+class TypePart:
+    """A part of a Python type, to validate a part of the value alone."""
+
+    def __init__(
+        self, schema: core_schema.CoreSchema, config: core_schema.CoreConfig | None
+    ) -> None:
+        self.schema = schema
+        self.config = config
+        """Of the class it belongs to (e.g. ``strict``)."""
+        self.definitions: list[core_schema.CoreSchema] = []
+
+    @cached_property
+    def validator(self) -> SchemaValidator:
+        schema = self.schema
+        if self.definitions:
+            schema = core_schema.definitions_schema(schema, self.definitions)
+        return SchemaValidator(schema, self.config)
+
+
 class _UnmaskedDefaults(GenerateJsonSchema):
     """JSON Schema tailored for interactive forms on Python types.
 
@@ -487,6 +539,8 @@ class _UnmaskedDefaults(GenerateJsonSchema):
     * Emits ``Decimal`` as a single pattern-validated string so input isn't rounded through float.
     * Marks fields with a default (or a factory) that pydantic fills in when they're left out
       (``x-filled-in``), so a form doesn't silently bring back a value the user removed.
+    * Numbers the fields with a default factory (``x-default-factory``), collected in
+      ``factories``.
     * Marks ordered sequences (``list[...]``, ``tuple[T, ...]``, ...) with ``uniqueItems: false``
       so lists of choices keep order and duplicates instead of becoming a multi-select set.
     * Numbers the values that pydantic doesn't read from JSON (``x-members``): enum members
@@ -496,6 +550,24 @@ class _UnmaskedDefaults(GenerateJsonSchema):
     """
 
     members: ClassVar[list[Any]]  # one list per target: set by a subclass
+    factories: ClassVar[list[TypePart]]
+    _config_of_class: core_schema.CoreConfig | None = None
+
+    def generate_inner(self, schema: Any) -> JsonSchemaValue:
+        outer = self._config_of_class
+        self._config_of_class = schema.get("config", outer)
+        try:
+            return super().generate_inner(schema)
+        finally:
+            self._config_of_class = outer
+
+    def _part(self, schema: core_schema.CoreSchema, parts: list[TypePart]) -> int:
+        """The number of a part of the type in ``parts``, to which it's added if it's new."""
+        for i, known in enumerate(parts):
+            if known.schema is schema:
+                return i
+        parts.append(TypePart(schema, self._config_of_class))
+        return len(parts) - 1
 
     def model_field_schema(self, schema: core_schema.ModelField) -> JsonSchemaValue:
         return _unless_skipped(schema, super().model_field_schema)
@@ -516,20 +588,17 @@ class _UnmaskedDefaults(GenerateJsonSchema):
         accepts = SchemaValidator(schema).isinstance_python
         if all(accepts(to_jsonable_python(value)) for value in raw):
             return json_schema
-        return {**json_schema, "x-members": [self._number(member) for member in members]}
-
-    def _number(self, member: Any) -> int:
-        for i, known in enumerate(self.members):
-            if known is member:
-                return i
-        self.members.append(member)
-        return len(self.members) - 1
+        return {**json_schema, "x-members": [_number(member, self.members) for member in members]}
 
     def encode_default(self, dft: Any) -> Any:
         return super().encode_default(unmask_secrets(dft))
 
     def default_schema(self, schema: core_schema.WithDefaultSchema) -> JsonSchemaValue:
-        return {**super().default_schema(schema), "x-filled-in": True}
+        json_schema = {**super().default_schema(schema), "x-filled-in": True}
+        factory = schema.get("default_factory")
+        if factory is not None and not schema.get("default_factory_takes_data"):
+            json_schema["x-default-factory"] = self._part(schema, self.factories)
+        return json_schema
 
     def decimal_schema(self, schema: core_schema.DecimalSchema) -> JsonSchemaValue:
         json_schema: JsonSchemaValue = {
@@ -572,13 +641,27 @@ class _UnmaskedDefaults(GenerateJsonSchema):
         return {**result, "writeOnly": True} if serializer == "_serialize_secret" else result
 
 
-def _form_schema(adapter: TypeAdapter[Any]) -> tuple[JsonSchemaValue, list[Any]]:
-    """The JSON Schema for a form, and the objects its ``x-members`` are the numbers of."""
+def _number(item: Any, items: list[Any]) -> int:
+    """The index of ``item`` in ``items``, to which it's added if it isn't there."""
+    for i, known in enumerate(items):
+        if known is item:
+            return i
+    items.append(item)
+    return len(items) - 1
+
+
+def _form_schema(adapter: TypeAdapter[Any]) -> tuple[JsonSchemaValue, type[_UnmaskedDefaults]]:
+    """The JSON Schema for a form, and what has the objects that the numbers in it stand for."""
 
     class Generator(_UnmaskedDefaults):
         members: ClassVar[list[Any]] = []
+        factories: ClassVar[list[TypePart]] = []
 
-    return adapter.json_schema(schema_generator=Generator), Generator.members
+    schema = adapter.json_schema(schema_generator=Generator)
+    core = adapter.core_schema
+    for part in Generator.factories:
+        part.definitions = core["definitions"] if core["type"] == "definitions" else []
+    return schema, Generator
 
 
 def _with_members(node: FormNode, value: Any, members: list[Any]) -> Any:
@@ -622,40 +705,87 @@ def _copied(value: Any) -> Any:
     return value
 
 
+def _validated(
+    validator: TypeAdapter[Any] | SchemaValidator,
+    value: Any,
+    members: list[Any],
+    form: Callable[[], FormNode],
+) -> Any:
+    """The instance for a form's value (``members``: see :func:`_with_members`).
+
+    Raises:
+        ValidationError: The value isn't valid.
+    """
+    try:
+        text = json.dumps(value)
+    except TypeError, ValueError:  # the starting values had other objects
+        text = None
+    try:
+        return validator.validate_python(_copied(value))
+    except ValidationError as exc:
+        problem = exc
+    if text is not None:
+        # The form's value is JSON-like: strict types take dates as text, tuples as
+        # lists, ... from JSON only
+        try:
+            return validator.validate_json(text)
+        except ValidationError as exc:
+            problem = exc
+    if members:
+        try:
+            return validator.validate_python(_with_members(form(), _copied(value), members))
+        except ValidationError as exc:
+            if exc.error_count() <= problem.error_count():  # without those about members
+                problem = exc
+    raise problem
+
+
+def _same(a: Any, b: Any) -> bool:
+    """Whether two objects are of the same types and equal, down to their parts."""
+    if type(a) is not type(b):
+        return False
+    match a:
+        case BaseModel():
+            return _same(dict(a), dict(b))
+        case dict():
+            return a.keys() == b.keys() and all(_same(a[key], b[key]) for key in a)
+        case [*_]:
+            return len(a) == len(b) and all(map(_same, a, b, strict=True))
+        case _ if dataclasses.is_dataclass(a):
+            return _same(vars(a), vars(b)) if hasattr(a, "__dict__") else bool(a == b)
+    return bool(a == b)
+
+
 def _type_target(target: type[Any]) -> FormTarget[Any]:
     adapter: TypeAdapter[Any] = TypeAdapter(target)
 
     def validate(value: Any) -> Any:
         try:
-            text = json.dumps(value)
-        except TypeError, ValueError:  # the starting values had other objects
-            text = None
-        try:
-            return adapter.validate_python(_copied(value))
+            return _validated(adapter, value, members, lambda: build_form(schema))
         except ValidationError as exc:
-            problem = exc
-        if text is not None:
-            # The form's value is JSON-like: strict types take dates as text, tuples as
-            # lists, ... from JSON only
-            try:
-                return adapter.validate_json(text)
-            except ValidationError as exc:
-                problem = exc
-        if members:
-            try:
-                return adapter.validate_python(
-                    _with_members(build_form(schema), _copied(value), members)
-                )
-            except ValidationError as exc:
-                if exc.error_count() <= problem.error_count():  # without those about members
-                    problem = exc
-        # a union's variant is named by its tag: "card" in the form, not <Kind.CARD: 'card'>
-        tags = {repr(m): to_jsonable_python(m.value) for m in members if isinstance(m, Enum)}
-        issues = [
-            Issue(path=tuple(tags.get(part, part) for part in error["loc"]), message=error["msg"])
-            for error in problem.errors()
-        ]
-        raise FormValidationError(issues) from problem
+            # a union's variant is named by its tag: "card" in the form, not <Kind.CARD: 'card'>
+            tags = {repr(m): to_jsonable_python(m.value) for m in members if isinstance(m, Enum)}
+            issues = [
+                Issue(tuple(tags.get(part, part) for part in error["loc"]), error["msg"])
+                for error in exc.errors()
+            ]
+            raise FormValidationError(issues) from exc
 
-    schema, members = _form_schema(adapter)
-    return FormTarget(schema=schema, validate_value=validate, python_patterns=True)
+    def default(part: TypePart, node: FormNode) -> Any:
+        value = cast("Any", part.schema)["default_factory"]()
+        shown = jsonable(unmask_secrets(value))
+        results = [_validated(part.validator, shown, members, lambda: node)]
+        with contextlib.suppress(ValidationError):  # another field can make it be read as JSON
+            results.append(part.validator.validate_json(json.dumps(shown)))
+        if not all(_same(result, value) for result in results):
+            raise ValueError("The form can't tell what it is")
+        return shown
+
+    schema, generator = _form_schema(adapter)
+    members = generator.members
+    return FormTarget(
+        schema=schema,
+        validate_value=validate,
+        python_patterns=True,
+        factories=[partial(default, part) for part in generator.factories],
+    )

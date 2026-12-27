@@ -74,6 +74,9 @@ answer = await fill({
 prompt per field (`ui="textual"` / `ui="sequential"` to choose). It raises
 `FormCancelledError` when the user cancels.
 
+With one prompt per field, Enter keeps the value shown in brackets. If the field can be `None`,
+too, `-` enters that, and `\-` the text "-".
+
 ### In a Textual app
 
 `FormView` embeds the form in any app. The app decides when to submit or cancel:
@@ -124,7 +127,7 @@ class OrderApp(App[Order]):
 from promptantic.form import build_form, field_errors, target_for
 
 target = target_for(Order)  # schema + validation (also for plain JSON Schemas)
-root = build_form(target.schema)  # the form tree: ObjectNode, StringNode, UnionNode, ...
+root = build_form(target.form_schema())  # the form tree: ObjectNode, StringNode, UnionNode, ...
 result = target.validate(value)  # FormValidationError lists every issue with its path
 ```
 

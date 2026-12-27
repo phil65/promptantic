@@ -8,7 +8,7 @@ import datetime as dt
 from decimal import Decimal
 from enum import Enum
 import itertools
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, ClassVar, Literal, TypedDict
 import warnings
 from zoneinfo import ZoneInfo, available_timezones
 
@@ -16,6 +16,7 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from pydantic import (
+    AfterValidator,
     AliasChoices,
     AliasPath,
     BaseModel,
@@ -41,6 +42,7 @@ from promptantic import SKIP_PROMPT_KEY
 from promptantic.form import (
     FormCancelledError,
     FormValidationError,
+    ObjectNode,
     build_form,
     starting_value,
     target_for,
@@ -921,3 +923,129 @@ async def test_an_unchanged_instance_stays_as_it_is(form: Any, kind: Any, value:
         Item(nullable=None, none=value, needed=value),
     ):
         assert await form(Item, item) == item
+
+
+class Made(BaseModel):
+    """Fields whose default is made by a function."""
+
+    calls: ClassVar[list[str]] = []
+
+    @staticmethod
+    def make(name: str, value: Any) -> Any:
+        def factory() -> Any:
+            Made.calls.append(name)
+            if value is OSError:
+                raise OSError
+            return value
+
+        return Field(default_factory=factory)
+
+    tags: list[str] = make("tags", ["a", "b"])
+    limits: dict[str, int] = make("limits", {"cpu": 1})
+    keys: list[SecretStr] = make("keys", [SecretStr("s")])
+    note: str | None = make("note", "n")
+    home: Creds | None = make("home", Creds(userName="u", password=SecretStr("p")))
+    nothing: int | None = make("nothing", None)
+    number: int = make("number", 7)
+    fails: list[int] = make("fails", OSError)
+    given: list[int] = Field(default_factory=lambda data: [data["number"]])
+
+
+def test_factory_defaults_are_made_for_each_form() -> None:
+    Made.calls.clear()
+    target = target_for(Made)
+    assert Made.calls == []
+    node = build_form(target.form_schema())
+    assert isinstance(node, ObjectNode)
+    defaults = {p.name: p.node.meta.default for p in node.properties if p.node.meta.has_default}
+    assert defaults == {
+        "tags": ["a", "b"],
+        "limits": {"cpu": 1},
+        "keys": ["s"],
+        "note": "n",
+        "home": {"userName": "u", "password": "p"},
+        "nothing": None,
+    }
+    called = ["tags", "limits", "keys", "note", "home", "nothing", "fails"]
+    assert Made.calls == called
+    target.form_schema()
+    assert Made.calls == called * 2
+    schema = {"properties": {"a": {"x-default-factory": 0}}}  # means nothing here
+    assert target_for(schema).form_schema() == schema
+
+
+@FORMS
+async def test_values_of_default_factories_are_kept(form: Any) -> None:
+    class Works(Made):
+        fails: list[int] = Field(default_factory=lambda: [1])
+
+    result = await form(Works)
+    assert result.model_dump() == Works().model_dump()
+    assert result.model_fields_set == set(Works.model_fields) - {"number", "given"}
+    with pytest.raises(OSError):  # pydantic's call isn't caught  # noqa: PT011
+        await form(Made)
+
+
+class Km(BaseModel):
+    value: float
+
+
+class Miles(BaseModel):
+    value: float
+
+
+def _no_miles(value: Any) -> Any:
+    if isinstance(value, Miles):
+        raise ValueError("no miles")  # noqa: TRY004
+    return value
+
+
+def _doubled(value: list[int]) -> list[int]:
+    return value * 2
+
+
+FACTORIES: dict[str, tuple[Any, Any, bool]] = {  # the type, the value, and if it's shown
+    "text": (str | None, "a", True),
+    "empty text": (str | None, "", True),
+    "none": (str | None, None, True),
+    "text that's too short": (Annotated[str, Field(min_length=2)] | None, "", False),
+    "empty list": (list[int], [], True),
+    "list that's too short": (Annotated[list[int], Field(min_length=2)], [1], False),
+    "another type": (list[int], (1, 2), False),
+    "changed by a validator": (Annotated[list[int], AfterValidator(_doubled)], [1], False),
+    "rejected": (Annotated[Km | Miles | None, AfterValidator(_no_miles)], Miles(value=5), False),
+    "first member": (Km | Miles | None, Km(value=5), True),
+    "other member": (Km | Miles | None, Miles(value=5), False),
+    "other member in a list": (list[Km | Miles], [Km(value=1), Miles(value=5)], False),
+    "other member in a map": (dict[str, Km | Miles], {"a": Miles(value=5)}, False),
+    "date": (dt.date | None, dt.date(2026, 1, 1), True),
+    "text like a date": (dt.date | str | None, "2026-01-01", False),
+    "date or text": (dt.date | str | None, dt.date(2026, 1, 1), False),
+    "float": (int | float | None, 5.0, True),
+    "set": (set[int], {1, 2}, True),
+}
+
+
+@FORMS
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("name", FACTORIES)
+async def test_an_unchanged_form_keeps_what_a_factory_gives(
+    form: Any, name: str, strict: bool
+) -> None:
+    kind, value, shown = FACTORIES[name]
+    made: list[Any] = []
+
+    def factory() -> Any:
+        made.append(value)
+        return value
+
+    class Item(BaseModel):
+        model_config = ConfigDict(strict=strict)
+        day: dt.date = dt.date(2026, 1, 1)
+        x: kind = Field(default_factory=factory)
+
+    result = await form(Item)
+    assert repr(result.x) == repr(value)
+    assert ("x" in result.model_fields_set) is shown
+    if shown:
+        assert len(made) == 1  # otherwise pydantic makes another one
