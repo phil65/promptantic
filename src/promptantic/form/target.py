@@ -680,7 +680,8 @@ class _UnmaskedDefaults(GenerateJsonSchema):
         if factory is not None and not schema.get("default_factory_takes_data"):
             json_schema["x-default-factory"] = self._part(schema, self.factories)
         default = schema.get("default")
-        if "default" in json_schema and ("anyOf" in json_schema or not _is_scalar(default)):
+        can_be_union = "anyOf" in json_schema or "$ref" in json_schema  # (it has a name)
+        if "default" in json_schema and (can_be_union or not _is_scalar(default)):
             json_schema["x-default-object"] = _number(default, self.defaults)
         return json_schema
 
@@ -887,9 +888,17 @@ def _read(
         for error in json_problem.errors():  # strict types refuse more than that
             at = error["loc"]
             is_picked = any(is_inside(at, [path]) or is_inside(path, [at]) for path in picked)
-            if error["type"].endswith("_type") and not is_picked:
+            if _is_strict(error["type"], members) and not is_picked:
                 raise json_problem
     return result
+
+
+def _is_strict(kind: str, members: list[Any]) -> bool:
+    """Whether a value with this kind of error can be fine for types that aren't strict.
+
+    JSON doesn't have the ``members`` of some enums: they have that error in any case.
+    """
+    return kind.endswith(("_type", "_parsing", "_inexact")) or (kind == "enum" and not members)
 
 
 def _is_read_as_json(
@@ -975,6 +984,8 @@ def _find_picks(
         typed: The value is part of an instance. Otherwise it can be data for a form, in which
             only the parts with other objects in them can tell.
     """
+    if isinstance(value, Secret):
+        value, typed = value.get_secret_value(), True
     parts: list[tuple[str | int, FormNode, Any, Any]] = []
     match node, data:
         case UnionNode(), _:

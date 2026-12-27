@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import dataclass
 import datetime as dt
+from enum import IntEnum
 import itertools
 from pathlib import Path
 from typing import Annotated, Any, Literal
@@ -17,6 +18,7 @@ from pydantic import (
     ConfigDict,
     Field,
     RootModel,
+    Secret,
     field_validator,
     model_validator,
 )
@@ -369,6 +371,40 @@ def test_strict_types_stay_strict() -> None:
         with pytest.raises(FormValidationError) as caught:
             target_for(Item).validate(value, picked)
         assert [issue.path for issue in caught.value.issues] == [("count",)]
+
+
+class Level(IntEnum):
+    LOW = 1
+
+
+@pytest.mark.parametrize(
+    ("kind", "value"),
+    [(dt.datetime, "2026-01-01"), (dt.date, "2026-01-01T00:00:00"), (Level, "1")],
+)
+def test_strict_types_refuse_the_same_texts_next_to_a_pick(kind: Any, value: str) -> None:
+    class Item(BaseModel):
+        model_config = ConfigDict(strict=True)
+        x: Km | Miles
+        other: kind
+
+    for picked in ({}, {("x",): (1,)}):
+        with pytest.raises(FormValidationError) as caught:
+            target_for(Item).validate({"x": {"value": 1}, "other": value}, picked)
+        assert [issue.path for issue in caught.value.issues] == [("other",)]
+
+
+@pytest.mark.parametrize("form", ["sequential", "textual"])
+async def test_members_in_named_unions_and_secrets(form: str) -> None:
+    class Item(BaseModel):
+        model_config = ConfigDict(strict=True)
+        day: dt.date = dt.date(2026, 1, 1)
+        named: When = "2026-01-01"
+        nullable: When | None = "2026-01-01"
+        secret: Secret[Km | Miles] = Secret(Miles(value=5))
+        inside: Secret[list[Km | Miles]] = Secret([Miles(value=5), Km(value=5)])
+
+    for initial in (None, Item()):
+        assert await unchanged(form, Item, initial) == Item()
 
 
 @pytest.mark.parametrize("index", [2, -1, True, "1", None, 0.0])
