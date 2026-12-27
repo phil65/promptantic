@@ -74,6 +74,9 @@ answer = await fill({
 prompt per field (`ui="textual"` / `ui="sequential"` to choose). It raises
 `FormCancelledError` when the user cancels.
 
+With one prompt per field, Enter keeps the value shown in brackets. If the field can be `None`,
+too, `-` enters that, and `\-` the text "-".
+
 ### In a Textual app
 
 `FormView` embeds the form in any app. The app decides when to submit or cancel:

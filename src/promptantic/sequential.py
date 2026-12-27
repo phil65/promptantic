@@ -1,4 +1,4 @@
-"""Ask for a form one field at a time (prompt-toolkit), where a full TUI can't run.
+r"""Ask for a form one field at a time (prompt-toolkit), where a full TUI can't run.
 
 Walks the same form tree as the Textual renderer: each field is a prompt that
 checks its input as it's typed (the field's own constraints), choices and union
@@ -6,8 +6,12 @@ variants are numbered lists, lists and maps ask whether to add another entry,
 and optional objects (or tuples, or lists that can't be empty) ask whether to fill
 them in at all. After the last field the whole value is validated; on problems they're
 listed and the form is asked again, with everything entered so far as the defaults.
+
+Enter keeps the value a field has. If it can be ``null``, too, ``-`` removes the value, and
+a backslash before it (``\-``) enters the text ``-``.
 """
 
+import re
 from typing import TYPE_CHECKING, Any
 
 from prompt_toolkit import PromptSession
@@ -162,14 +166,46 @@ class _Asker:
 
         A secret's default is shown masked.
         """
-        self.asked = True
-        self._unasked = 0
-        masked = " [********]" if secret else f" [{default}]"
-        shown = "" if default == "" else masked
 
         def check(text: str) -> None:
             if validator is not None:
                 validator(text or default)
+
+        message += _shown(default, secret=secret)
+        return await self._input(message, validator=check, secret=secret) or default
+
+    async def _prompt_or_null(
+        self,
+        node: FormNode,
+        initial: Any,
+        message: str,
+        *,
+        default: str = "",
+        validator: Callable[[str], object],
+        secret: bool = False,
+    ) -> str | None:
+        """Like :meth:`_prompt`; ``None``: the user entered ``null`` in place of a value."""
+        if not node.nullable or initial is UNSET or initial is None:
+            return await self._prompt(message, default=default, validator=validator, secret=secret)
+
+        def read(text: str) -> str | None:
+            if text == "-":
+                return None
+            return (text[1:] if _ESCAPED.fullmatch(text) else text) or default
+
+        def check(text: str) -> None:
+            answer = read(text)
+            if answer is not None:
+                validator(answer)
+
+        message += f"{_shown(default, secret=secret)} (- for none)"
+        return read(await self._input(message, validator=check, secret=secret))
+
+    async def _input(
+        self, message: str, *, validator: Callable[[str], object], secret: bool = False
+    ) -> str:
+        self.asked = True
+        self._unasked = 0
 
         # the history keeps every input, and offers it at the next prompts: not for a secret
         buffer = self.session.default_buffer
@@ -177,15 +213,14 @@ class _Asker:
         if secret:
             buffer.history = DummyHistory()
         try:
-            answer = await self.session.prompt_async(
-                f"{message}{shown}: ",
-                validator=_validator(check),
+            return await self.session.prompt_async(
+                f"{message}: ",
+                validator=_validator(validator),
                 is_password=secret,
                 validate_while_typing=False,
             )
         finally:
             buffer.history = history
-        return answer or default
 
     async def _text(
         self, node: StringNode | NumberNode | AnyNode, label: str, initial: Any, *, required: bool
@@ -219,10 +254,12 @@ class _Asker:
         if secret:
             app.clipboard = InMemoryClipboard()
         try:
-            text = await self._prompt(label, default=default, validator=check, secret=secret)
+            text = await self._prompt_or_null(
+                node, initial, label, default=default, validator=check, secret=secret
+            )
         finally:
             app.clipboard = clipboard
-        return parse(text)
+        return None if text is None else parse(text)
 
     async def _boolean(
         self, node: BooleanNode, label: str, initial: Any, *, required: bool
@@ -236,7 +273,11 @@ class _Asker:
                 return
             raise FieldError("Answer y or n")
 
-        answer = await self._prompt(f"{label} [y/n]", default=default, validator=check)
+        answer = await self._prompt_or_null(
+            node, initial, f"{label} [y/n]", default=default, validator=check
+        )
+        if answer is None:
+            return None
         answer = answer.strip().lower()
         if answer == "":
             return no_value(node, optional=optional)
@@ -246,15 +287,22 @@ class _Asker:
         if node.fixed:
             return node.choices[0].value
         labels = [choice.label for choice in node.choices]
-        index = await self._pick(
-            label, labels, choice_index(node, initial), optional=node.nullable or not required
-        )
+        default = choice_index(node, initial)
+        optional = node.nullable or not required
+        index = await self._pick(node, initial, label, labels, default, optional=optional)
         if index is None:
             return no_value(node, optional=_starts_left_out(initial, required=required))
         return node.choices[index].value
 
     async def _pick(
-        self, label: str, labels: list[str], default: int | None, *, optional: bool
+        self,
+        node: ChoiceNode | UnionNode,
+        initial: Any,
+        label: str,
+        labels: list[str],
+        default: int | None,
+        *,
+        optional: bool,
     ) -> int | None:
         self.echo(f"{label}:")
         for i, text in enumerate(labels, start=1):
@@ -264,10 +312,9 @@ class _Asker:
             if _parse_pick(text, labels) is None and not (optional and text.strip() == ""):
                 raise FieldError(f"Enter 1-{len(labels)}")
 
-        text = await self._prompt(
-            "Choice", default="" if default is None else str(default + 1), validator=check
-        )
-        return _parse_pick(text, labels)
+        number = "" if default is None else str(default + 1)
+        text = await self._prompt_or_null(node, initial, "Choice", default=number, validator=check)
+        return None if text is None else _parse_pick(text, labels)
 
     async def _multi_choice(
         self, node: ArrayNode, label: str, initial: Any, *, required: bool
@@ -289,7 +336,11 @@ class _Asker:
                 raise FieldError(f"Enter numbers 1-{len(values)}")
             return list(dict.fromkeys(indexes))
 
-        text = await self._prompt("Choices", default=default, validator=parse)
+        text = await self._prompt_or_null(
+            node, initial, "Choices", default=default, validator=parse
+        )
+        if text is None:
+            return None
         picked = [values[i] for i in parse(text)]
         return picked or _empty(node, initial, required=required)
 
@@ -424,9 +475,8 @@ class _Asker:
         optional = node.nullable or not required
         # empty input means none, not the first variant, unless there's a value to start from
         default = None if optional and initial is UNSET else variant_index(node, initial)
-        index = await self._pick(
-            label or "Kind", [v.label for v in variants], default, optional=optional
-        )
+        labels = [variant.label for variant in variants]
+        index = await self._pick(node, initial, label or "Kind", labels, default, optional=optional)
         if index is None:
             return no_value(node, optional=_starts_left_out(initial, required=required))
         # another variant than the starting value's starts empty
@@ -463,6 +513,16 @@ class _Asker:
         answer = await self._prompt(f"{question}? [{'Y/n' if default else 'y/N'}]", validator=check)
         answer = answer.strip().lower()
         return default if answer == "" else answer in _YES
+
+
+_ESCAPED = re.compile(r"\\+-")
+"""A ``-`` that is meant as text: the first backslash is taken away."""
+
+
+def _shown(default: str, *, secret: bool) -> str:
+    if default == "":
+        return ""
+    return " [********]" if secret else f" [{default}]"
 
 
 def _validator(check: Callable[[str], object]) -> Validator:
