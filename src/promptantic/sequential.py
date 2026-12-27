@@ -11,6 +11,7 @@ Enter keeps the value a field has. If it can be ``null``, too, ``-`` removes the
 a backslash before it (``\-``) enters the text ``-``.
 """
 
+from contextlib import contextmanager
 import re
 from typing import TYPE_CHECKING, Any
 
@@ -53,11 +54,11 @@ from promptantic.form import (
 
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Mapping
+    from collections.abc import Callable, Generator, Mapping, Sequence
 
     from prompt_toolkit.document import Document
 
-    from promptantic.form import FormNode
+    from promptantic.form import FormNode, Path, Picked
     from promptantic.form.nodes import Unset
 
 
@@ -94,7 +95,7 @@ async def fill_sequential(
         say(heading)
     value: Any = starting_value(initial)
     while True:
-        asker.rounds += 1
+        asker.start_round()
         try:
             value = await asker.ask(root, "", value, required=True, depth=0)
         except EOFError, KeyboardInterrupt:  # Ctrl-D / Ctrl-C
@@ -102,7 +103,7 @@ async def fill_sequential(
         except RecursionError:  # e.g. a required field with the object itself
             raise SchemaError("The form contains itself, there's no end to it") from None
         try:
-            return form_target.validate({} if value is UNSET else value)
+            return form_target.validate({} if value is UNSET else value, asker.picked)
         except FormValidationError as exc:
             if not asker.asked:  # e.g. only constants: another round would be the same
                 raise
@@ -123,6 +124,42 @@ class _Asker:
         self.python_patterns = python_patterns
         self.asked = False
         self._unasked = 0
+        self._path: Path = ()
+        """Where in the value the current question is."""
+        self._shown: dict[Path, tuple[int, ...]] = {}
+        """The variants of unions, in this round."""
+        self._explicit: set[Path] = set()
+        """Which of them the user picked: the others are guesses from a starting value."""
+        self._before: Picked = {}
+        """The picked ones of the round before."""
+
+    @property
+    def picked(self) -> Picked:
+        """The variants the user picked in this round."""
+        return {path: self._shown[path] for path in self._explicit}
+
+    def start_round(self) -> None:
+        self.rounds += 1
+        self._before, self._shown, self._explicit = self.picked, {}, set()
+
+    @contextmanager
+    def _at(self, key: str | int) -> Generator[None]:
+        """Ask for a part of the current value."""
+        outer = self._path
+        self._path = (*outer, key)
+        # a map key that is entered again: its value is the starting value now
+        inside = [path for path in self._shown if path[: len(self._path)] == self._path]
+        self._before = {
+            **self._before,
+            **{p: self._shown[p] for p in inside if p in self._explicit},
+        }
+        for path in inside:
+            del self._shown[path]
+            self._explicit.discard(path)
+        try:
+            yield
+        finally:
+            self._path = outer
 
     async def ask(  # noqa: PLR0911
         self, node: FormNode, label: str, initial: Any, *, required: bool, depth: int
@@ -359,16 +396,18 @@ class _Asker:
         items: list[Any] = []
         start = dict(enumerate(initial)) if isinstance(initial, list) else {}
         for value in (await self._kept(node.items, label, "[{}]", start)).values():
-            item = await self.ask(
-                node.items, f"{label}[{len(items)}]", value, required=True, depth=depth + 1
-            )
+            with self._at(len(items)):
+                item = await self.ask(
+                    node.items, f"{label}[{len(items)}]", value, required=True, depth=depth + 1
+                )
             items.append(None if item is UNSET else item)
         while (node.max_items is None or len(items) < node.max_items) and (
             len(items) < (node.min_items or 0) or await self._confirm(f"Add an item to {label}")
         ):
-            item = await self.ask(
-                node.items, f"{label}[{len(items)}]", UNSET, required=True, depth=depth + 1
-            )
+            with self._at(len(items)):
+                item = await self.ask(
+                    node.items, f"{label}[{len(items)}]", UNSET, required=True, depth=depth + 1
+                )
             items.append(None if item is UNSET else item)
         return items or _empty(node, initial, required=required)
 
@@ -380,24 +419,30 @@ class _Asker:
             f"Fill in {label or 'this'}", default=isinstance(initial, list | tuple)
         ):
             return no_value(node, optional=optional)
-        items: list[Any] = [
-            await self.ask(p, f"{label}[{i}]", _at(initial, i), required=True, depth=depth)
-            for i, p in enumerate(node.positions)
-        ]
+        items: list[Any] = []
+        for i, position in enumerate(node.positions):
+            start_value = _at(initial, i)
+            with self._at(i):
+                item = await self.ask(
+                    position, f"{label}[{i}]", start_value, required=True, depth=depth
+                )
+            items.append(item)
         extra = list(initial[len(node.positions) :]) if isinstance(initial, list | tuple) else []
         if node.rest is not None:
             start = {len(node.positions) + i: v for i, v in enumerate(extra)}
             for value in (await self._kept(node.rest, label, "[{}]", start)).values():
-                item = await self.ask(
-                    node.rest, f"{label}[{len(items)}]", value, required=True, depth=depth + 1
-                )
+                with self._at(len(items)):
+                    item = await self.ask(
+                        node.rest, f"{label}[{len(items)}]", value, required=True, depth=depth + 1
+                    )
                 items.append(None if item is UNSET else item)
             while (node.max_items is None or len(items) < node.max_items) and (
                 len(items) < (node.min_items or 0) or await self._confirm(f"Add an item to {label}")
             ):
-                item = await self.ask(
-                    node.rest, f"{label}[{len(items)}]", UNSET, required=True, depth=depth + 1
-                )
+                with self._at(len(items)):
+                    item = await self.ask(
+                        node.rest, f"{label}[{len(items)}]", UNSET, required=True, depth=depth + 1
+                    )
                 items.append(None if item is UNSET else item)
         elif node.allow_extra:
             items.extend(extra)
@@ -419,20 +464,22 @@ class _Asker:
         start = initial if isinstance(initial, dict) else {}
         for key, value in (await self._kept(any_key, label, ".{}", start)).items():
             value_node = node.value_node(key) or any_key
-            result[key] = await self.ask(
-                value_node, f"{label}.{key}", value, required=True, depth=depth + 1
-            )
+            with self._at(key):
+                result[key] = await self.ask(
+                    value_node, f"{label}.{key}", value, required=True, depth=depth + 1
+                )
         while await self._confirm(f"Add an entry to {label}"):
             key = await self._prompt("Key", validator=check_key)
             if key in result:
                 self.echo(f"  {key} is already there, this changes it")
-            result[key] = await self.ask(
-                node.value_node(key) or any_key,
-                f"{label}.{key}",
-                result.get(key, UNSET),
-                required=True,
-                depth=depth + 1,
-            )
+            with self._at(key):
+                result[key] = await self.ask(
+                    node.value_node(key) or any_key,
+                    f"{label}.{key}",
+                    result.get(key, UNSET),
+                    required=True,
+                    depth=depth + 1,
+                )
         return result or _empty(node, initial, required=required)
 
     async def _object(
@@ -454,13 +501,14 @@ class _Asker:
                     result[prop.name] = values[prop.name]
                 continue
             name = f"{'  ' * depth}{prop.label}{' *' if prop.required else ''}"
-            value = await self.ask(
-                prop.node,
-                name,
-                values.get(prop.name, UNSET),
-                required=prop.required,
-                depth=depth + 1,
-            )
+            with self._at(prop.name):
+                value = await self.ask(
+                    prop.node,
+                    name,
+                    values.get(prop.name, UNSET),
+                    required=prop.required,
+                    depth=depth + 1,
+                )
             if value is not UNSET:
                 result[prop.name] = value
         # keep the extra starting values, if free keys are allowed
@@ -475,10 +523,23 @@ class _Asker:
         optional = node.nullable or not required
         # empty input means none, not the first variant, unless there's a value to start from
         default = None if optional and initial is UNSET else variant_index(node, initial)
+        outer = self._shown.get(self._path, ())  # this union is a variant itself
+        before = self._before.get(self._path, ())
+        picked = (
+            default is not None
+            and initial is not UNSET
+            and len(before) > len(outer)
+            and before[: len(outer)] == outer
+        )
+        if picked:
+            default = before[len(outer)]
         labels = [variant.label for variant in variants]
         index = await self._pick(node, initial, label or "Kind", labels, default, optional=optional)
         if index is None:
             return no_value(node, optional=_starts_left_out(initial, required=required))
+        self._shown[self._path] = (*outer, index)
+        if picked or index != default or initial is UNSET:
+            self._explicit.add(self._path)
         # another variant than the starting value's starts empty
         start = initial if index == default else UNSET
         variant = variants[index].node
@@ -486,7 +547,7 @@ class _Asker:
         is_input = isinstance(variant, StringNode | NumberNode | AnyNode | ChoiceNode)
         return await self.ask(variant, label, start, required=required or not is_input, depth=depth)
 
-    async def _kept[K](
+    async def _kept[K: (str, int)](
         self, node: FormNode, label: str, suffix: str, entries: dict[K, Any]
     ) -> dict[K, Any]:
         """The entries of a list or map that the user doesn't remove (``node``: of an entry)."""
@@ -503,7 +564,20 @@ class _Asker:
                 question += f" ({value})"
             if await self._confirm(question, default=True):
                 kept[key] = value
+        self._move_picked(list(entries), list(kept))
         return kept
+
+    def _move_picked(self, entries: Sequence[str | int], kept: Sequence[str | int]) -> None:
+        """The entries of the current list or map are only the ``kept`` ones now."""
+        moved = {key: entries[i] if isinstance(key, int) else key for i, key in enumerate(kept)}
+        count = len(self._path)
+        before: dict[Path, tuple[int, ...]] = {}
+        for path, indexes in self._before.items():
+            if path[:count] != self._path or len(path) == count or path[count] not in entries:
+                before[path] = indexes
+            elif path[count] in moved:
+                before[*path[:count], moved[path[count]], *path[count + 1 :]] = indexes
+        self._before = before
 
     async def _confirm(self, question: str, *, default: bool = False) -> bool:
         def check(text: str) -> None:

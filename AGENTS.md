@@ -44,6 +44,10 @@ API stable.
     nowhere or in circles).
   - `validator.py`: `schema_validator()`: jsonschema's validator for a checked schema, with
     `matches_pattern()` (of `values.py`) for its patterns and without loading `$ref`s.
+  - `picked.py`: `replace_picked()`: validates the union variants that the user picked with
+    their own core schema first (`x-variant` numbers them), so that pydantic doesn't pick
+    another one by the value. Renderers pass them to `validate(value, picked)`, by path;
+    the variant of a starting value isn't passed: it's a guess.
 - `src/promptantic/sequential.py`: `fill_sequential()`: walks the tree with one
   prompt-toolkit prompt per field (`_Asker`); lists/maps ask "Add ...?", unions and choices
   are numbered lists. After the last field the whole value is validated; on issues they

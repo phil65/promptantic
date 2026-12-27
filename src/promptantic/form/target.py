@@ -48,6 +48,7 @@ from promptantic.form.nodes import (
     TupleNode,
     UnionNode,
 )
+from promptantic.form.picked import UnionMember, replace_picked
 from promptantic.form.values import best_fit, choice_index, format_checker, variant_index
 
 
@@ -59,9 +60,7 @@ if TYPE_CHECKING:
     from pydantic_core import core_schema
 
     from promptantic.form.nodes import FormNode, Unset
-
-
-type Path = tuple[str | int, ...]
+    from promptantic.form.picked import Path, Picked
 
 
 @dataclass(frozen=True)
@@ -97,6 +96,8 @@ class FormTarget[T]:
     them, which some patterns keep busy without end: not for schemas from elsewhere."""
     factories: Sequence[Callable[[], Any]] = ()
     """The default factories that ``x-default-factory`` in the schema has the numbers of."""
+    validate_picked: Callable[[Any, Picked], T] | None = None
+    """Like ``validate_value``, for a value with variants that the user picked."""
 
     @property
     def title(self) -> str | None:
@@ -111,12 +112,19 @@ class FormTarget[T]:
         """
         return _with_factory_defaults(self.schema, self) if self.factories else self.schema
 
-    def validate(self, value: Any) -> T:
+    def validate(self, value: Any, picked: Picked | None = None) -> T:
         """The validated result (a model instance for Python types).
+
+        Args:
+            value: The value entered.
+            picked: The variants that the user picked in unions. For Python types, the
+                result has these; without them, the ones that pydantic takes for the value.
 
         Raises:
             FormValidationError: With every issue found, not only the first.
         """
+        if picked and self.validate_picked is not None:
+            return self.validate_picked(value, picked)
         return self.validate_value(value)
 
 
@@ -521,12 +529,45 @@ class _UnmaskedDefaults(GenerateJsonSchema):
       so lists of choices keep order and duplicates instead of becoming a multi-select set.
     * Numbers the values that pydantic doesn't read from JSON (``x-members``): enum members
       with a ``Decimal`` or a date, ``Literal[Kind.X]``. They are collected in ``members``.
+    * Numbers the members of unions (``x-variant``), collected in ``variants``: which one
+      the user picked decides about the result (:mod:`promptantic.form.picked`).
     * Says that the keys of a ``dict`` have to match their pattern.
     * Accepts fields without a JSON Schema (a callback) if they aren't asked for.
     """
 
     members: ClassVar[list[Any]]  # one list per target: set by a subclass
     factories: ClassVar[list[Callable[[], Any]]]
+    variants: ClassVar[list[UnionMember]]
+    _config_of_class: core_schema.CoreConfig | None = None
+
+    def generate_inner(self, schema: Any) -> JsonSchemaValue:
+        outer = self._config_of_class
+        self._config_of_class = schema.get("config", outer)
+        try:
+            return super().generate_inner(schema)
+        finally:
+            self._config_of_class = outer
+
+    def union_schema(self, schema: core_schema.UnionSchema) -> JsonSchemaValue:
+        members: list[JsonSchemaValue] = []
+        for choice in schema["choices"]:
+            member = choice[0] if isinstance(choice, tuple) else choice
+            # no members if it has no JSON Schema, which pydantic skips
+            json_schema = super().union_schema({"type": "union", "choices": [member]})
+            if json_schema.keys() == {"anyOf"}:  # a union in the union
+                members += json_schema["anyOf"]
+            else:
+                members.append({**json_schema, "x-variant": self._variant(member)})
+        # members that look the same in the form are one there
+        unique = {repr({**member, "x-variant": None}): member for member in reversed(members)}
+        return self.get_union_of_schemas(list(reversed(unique.values())))
+
+    def _variant(self, member: core_schema.CoreSchema) -> int:
+        for i, known in enumerate(self.variants):
+            if known.schema is member:
+                return i
+        self.variants.append(UnionMember(member, self._config_of_class))
+        return len(self.variants) - 1
 
     def model_field_schema(self, schema: core_schema.ModelField) -> JsonSchemaValue:
         return _unless_skipped(schema, super().model_field_schema)
@@ -615,8 +656,13 @@ def _form_schema(adapter: TypeAdapter[Any]) -> tuple[JsonSchemaValue, type[_Unma
     class Generator(_UnmaskedDefaults):
         members: ClassVar[list[Any]] = []
         factories: ClassVar[list[Callable[[], Any]]] = []
+        variants: ClassVar[list[UnionMember]] = []
 
-    return adapter.json_schema(schema_generator=Generator), Generator
+    schema = adapter.json_schema(schema_generator=Generator)
+    core = adapter.core_schema
+    for variant in Generator.variants:
+        variant.definitions = core["definitions"] if core["type"] == "definitions" else []
+    return schema, Generator
 
 
 def _with_members(node: FormNode, value: Any, members: list[Any]) -> Any:
@@ -660,40 +706,90 @@ def _copied(value: Any) -> Any:
     return value
 
 
+def _validated(
+    validator: TypeAdapter[Any] | SchemaValidator,
+    value: Any,
+    members: list[Any],
+    form: Callable[[], FormNode],
+) -> Any:
+    """The instance for a form's value (``members``: see :func:`_with_members`).
+
+    Raises:
+        ValidationError: The value isn't valid.
+    """
+    try:
+        text = json.dumps(value)
+    except TypeError, ValueError:  # it has other objects: starting values, picked variants
+        text = None
+    try:
+        return validator.validate_python(_copied(value))
+    except ValidationError as exc:
+        problem = exc
+    if text is not None:
+        # The form's value is JSON-like: strict types take dates as text, tuples as
+        # lists, ... from JSON only
+        try:
+            return validator.validate_json(text)
+        except ValidationError as exc:
+            problem = exc
+    if members:
+        try:
+            return validator.validate_python(_with_members(form(), _copied(value), members))
+        except ValidationError as exc:
+            if exc.error_count() <= problem.error_count():  # without those about members
+                problem = exc
+    raise problem
+
+
 def _type_target(target: type[Any]) -> FormTarget[Any]:
     adapter: TypeAdapter[Any] = TypeAdapter(target)
 
-    def validate(value: Any) -> Any:
-        try:
-            text = json.dumps(value)
-        except TypeError, ValueError:  # the starting values had other objects
-            text = None
-        try:
-            return adapter.validate_python(_copied(value))
-        except ValidationError as exc:
-            problem = exc
-        if text is not None:
-            # The form's value is JSON-like: strict types take dates as text, tuples as
-            # lists, ... from JSON only
-            try:
-                return adapter.validate_json(text)
-            except ValidationError as exc:
-                problem = exc
-        if members:
-            try:
-                return adapter.validate_python(
-                    _with_members(build_form(schema), _copied(value), members)
-                )
-            except ValidationError as exc:
-                if exc.error_count() <= problem.error_count():  # without those about members
-                    problem = exc
+    def issues_of(problem: ValidationError, path: Path = ()) -> list[Issue]:
         # a union's variant is named by its tag: "card" in the form, not <Kind.CARD: 'card'>
         tags = {repr(m): to_jsonable_python(m.value) for m in members if isinstance(m, Enum)}
-        issues = [
-            Issue(path=tuple(tags.get(part, part) for part in error["loc"]), message=error["msg"])
+        return [
+            Issue((*path, *(tags.get(part, part) for part in error["loc"])), error["msg"])
             for error in problem.errors()
         ]
-        raise FormValidationError(issues) from problem
+
+    def validate(value: Any) -> Any:
+        try:
+            return _validated(adapter, value, members, lambda: build_form(schema))
+        except ValidationError as exc:
+            raise FormValidationError(issues_of(exc)) from exc
+
+    def validate_picked(value: Any, picked: Picked) -> Any:
+        problems: dict[Path, list[Issue]] = {}
+
+        def instance(variant: FormNode, part: Any, path: Path) -> Any:
+            number = variant.meta.extensions.get("variant")
+            if number is None:
+                return part
+            try:
+                validator = generator.variants[number].validator
+                return _validated(validator, part, members, lambda: variant)
+            except ValidationError as exc:
+                problems[path] = issues_of(exc, path)
+            except Exception:  # noqa: BLE001  # a validator that needs the whole value
+                pass
+            return part
+
+        with_instances = replace_picked(build_form(schema), value, picked, instance)
+        if not problems:
+            with contextlib.suppress(Exception):
+                return _validated(adapter, with_instances, members, lambda: build_form(schema))
+            plain = validate(value)  # any other error is one of the plain value, too
+            # strict types take dates as text from JSON only, which has no instances
+            with contextlib.suppress(Exception):
+                return adapter.validate_python(with_instances, strict=False)
+            return plain  # a validator needs the plain value: pydantic picks the members
+        issues = [issue for part in problems.values() for issue in part]
+        try:
+            validate(value)
+        except FormValidationError as exc:  # and those of the other fields
+            inside = [(path, len(path)) for path in problems]
+            issues += [i for i in exc.issues if all(i.path[:n] != path for path, n in inside)]
+        raise FormValidationError(issues)
 
     schema, generator = _form_schema(adapter)
     members = generator.members
@@ -702,4 +798,5 @@ def _type_target(target: type[Any]) -> FormTarget[Any]:
         validate_value=validate,
         python_patterns=True,
         factories=generator.factories,
+        validate_picked=validate_picked if generator.variants else None,
     )

@@ -135,7 +135,7 @@ class FormView(Widget):
             self._summary([str(exc)])
             return
         try:
-            result = self.target.validate(value)
+            result = self.target.validate(value, root.picked())
         except FormValidationError as exc:
             placed: dict[Editor, list[str]] = {}
             unplaced: list[str] = []

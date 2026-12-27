@@ -131,6 +131,10 @@ root = build_form(target.form_schema())  # the form tree: ObjectNode, StringNode
 result = target.validate(value)  # FormValidationError lists every issue with its path
 ```
 
+For a Python type, `validate(value, picked)` also takes the variants that the user picked in
+unions: `{("distance",): (1,)}` makes the value of `distance: Km | Miles` miles, even if it
+fits both.
+
 Nested parts of the tree are built on first access, so recursive schemas work.
 
 A JSON Schema may come from somebody else, so its target is careful with it:
