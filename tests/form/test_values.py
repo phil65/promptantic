@@ -59,6 +59,13 @@ def test_field_errors(node, value, expected: list[str]) -> None:
     assert field_errors(node, value) == expected
 
 
+def test_booleans_are_no_numbers_in_choices() -> None:
+    node = build_form({"enum": [0, 1, [1], {"a": 1}]})
+    assert [field_errors(node, value) for value in (1, 1.0, [1], {"a": 1})] == [[]] * 4
+    for value in (True, [True], {"a": True}, [1, 1]):
+        assert field_errors(node, value) == ["Pick one of the options"]
+
+
 def test_collection_field_errors() -> None:
     schema = {"type": "array", "items": {"type": "integer"}, "minItems": 1, "uniqueItems": True}
     node = build_form(schema)

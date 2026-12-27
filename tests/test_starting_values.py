@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import datetime as dt
 from decimal import Decimal
 from enum import Enum
+import itertools
 from typing import Annotated, Any, Literal, TypedDict
 import warnings
 from zoneinfo import ZoneInfo, available_timezones
@@ -37,7 +38,13 @@ from pydantic.errors import PydanticInvalidForJsonSchema
 import pytest
 
 from promptantic import SKIP_PROMPT_KEY
-from promptantic.form import FormValidationError, build_form, starting_value, target_for
+from promptantic.form import (
+    FormCancelledError,
+    FormValidationError,
+    build_form,
+    starting_value,
+    target_for,
+)
 from promptantic.generator import initial_values
 from promptantic.sequential import fill_sequential
 
@@ -45,7 +52,7 @@ from promptantic.sequential import fill_sequential
 async def sequential(target: Any, initial: Any = None) -> Any:
     """The form's result with every prompt accepted as it is."""
     with create_pipe_input() as pipe:
-        pipe.send_text("\n" * 20)
+        pipe.send_text("\n" * 100)
         session: PromptSession[str] = PromptSession(input=pipe, output=DummyOutput())
         form = fill_sequential(target, session=session, initial=initial, echo=lambda _: None)
         return await asyncio.wait_for(form, timeout=10)
@@ -460,7 +467,7 @@ async def test_generic_secret_values_are_not_shown() -> None:
 
     shown: list[str] = []
     with create_pipe_input() as pipe:
-        pipe.send_text("\n" * 20)
+        pipe.send_text("\n" * 100)
         session: PromptSession[str] = PromptSession(input=pipe, output=DummyOutput())
         original = session.prompt_async
 
@@ -672,3 +679,245 @@ def test_a_field_that_is_asked_needs_a_json_schema() -> None:
 
     with pytest.raises(PydanticInvalidForJsonSchema):
         target_for(Task)
+
+
+class Flags(BaseModel):
+    number: Literal[False, 0, True, 1] = 0
+    truth: Literal[0, False, 1, True] = True
+
+
+@FORMS
+async def test_choices_tell_numbers_from_booleans(form: Any) -> None:
+    assert repr(await form(Flags)) == repr(Flags())  # not ==, as True == 1
+    schema = {
+        "type": "object",
+        "properties": {
+            "picks": {"type": "array", "items": {"enum": [0, False, 1, True]}, "uniqueItems": True},
+            "either": {"anyOf": [{"enum": [0, 1]}, {"type": "boolean"}]},
+        },
+    }
+    values = {"picks": [False, 1], "either": True}
+    assert repr(await form(schema, values)) == repr(values)
+
+
+@FORMS
+async def test_keys_that_match_a_pattern_are_kept(form: Any) -> None:
+    patterns = {"^S_": {"type": "string"}, "^I_": {"type": "integer"}, "^S_x": False}
+    pattern_keys = {"type": "object", "patternProperties": patterns}
+    values = {"S_a": "x", "I_a": 5}
+    # the other keys can have anything, or what additionalProperties says
+    assert await form(pattern_keys, {**values, "a": 5}) == {**values, "a": 5}
+    schema = {**pattern_keys, "additionalProperties": {"type": "string"}}
+    assert await form(schema, {**values, "a": "5"}) == {**values, "a": "5"}
+    schema["additionalProperties"] = False
+    assert await form({**schema, "minProperties": 1}, values) == values
+    # next to declared properties there's no question for them, others are dropped as before
+    schema["properties"] = {"name": {"type": "string"}}
+    values["name"] = "n"
+    assert await form(schema, {**values, "other": 1, "S_x": "y"}) == values
+
+
+class Notes(BaseModel):
+    note: Annotated[str, Field(min_length=0)] | None = None
+    given: Annotated[str, Field(min_length=0)] | None
+    text: str | None = ""
+    day: dt.date | None
+
+
+@FORMS
+async def test_none_and_empty_text_are_kept_apart(form: Any) -> None:
+    unset = Notes(given=None, day=None)
+    assert await form(Notes) == unset
+    assert await form(Notes, unset) == unset
+    # "" is no date: null, rather than an error
+    empty = {"note": "", "given": "", "text": "", "day": ""}
+    assert await form(Notes, empty) == Notes(note="", given="", text="", day=None)
+
+
+STREET = {"type": "object", "properties": {"street": {"type": "string"}}, "required": ["street"]}
+OPTIONAL = {
+    "object": STREET,
+    "picks": {"type": "array", "minItems": 1, "items": {"enum": ["a", "b"]}},
+    "list": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+    "tuple": {"type": "array", "prefixItems": [{"type": "integer"}, {"type": "string"}]},
+    "map": {"type": "object", "additionalProperties": {"type": "string"}, "minProperties": 1},
+    "boolean": {"type": "boolean"},
+    "union": {"anyOf": [{"type": "boolean"}, STREET]},
+}
+
+
+@FORMS
+@pytest.mark.parametrize("kind", OPTIONAL)
+async def test_optional_parts_can_be_left_out(form: Any, kind: str) -> None:
+    schema = {"type": "object", "properties": {"x": OPTIONAL[kind]}}
+    assert await form(schema) == {}
+
+
+@FORMS
+async def test_optional_parts_keep_what_is_given(form: Any) -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            **OPTIONAL,
+            "flag": {"type": "boolean", "default": False},
+            "pair": {"type": "array", "prefixItems": [{}], "default": [None]},
+            "tags": {"type": "array", "items": {"type": "string"}},
+        },
+    }
+    assert await form(schema) == {"flag": False, "pair": [None]}
+    values = {
+        "object": {"street": "s"},
+        "picks": ["b"],
+        "list": ["l"],
+        "tuple": [1, "t"],
+        "map": {"k": "v"},
+        "boolean": False,
+        "union": {"street": "u"},
+        "flag": True,
+        "pair": [2],
+        "tags": ["g"],
+    }
+    assert await form(schema, values) == values
+
+
+@FORMS
+async def test_boolean_with_a_default_factory(form: Any) -> None:
+    class Flag(BaseModel):
+        on: bool = Field(default_factory=lambda: True)
+
+    assert await form(Flag) == Flag(on=True)
+    assert await form(Flag, {"on": False}) == Flag(on=False)
+
+
+ITEM = {"type": "integer"}
+KINDS: dict[str, tuple[Any, Any]] = {  # the schema, and a value
+    "text": ({"type": "string"}, "a"),
+    "any length": ({"type": "string", "minLength": 0}, "a"),
+    "date": ({"type": "string", "format": "date"}, "2026-01-02"),
+    "integer": (ITEM, 5),
+    "boolean": ({"type": "boolean"}, False),
+    "choice": ({"enum": ["a", "b"]}, "b"),
+    "any": ({"description": "JSON"}, [1]),
+    "picks": ({"type": "array", "items": {"enum": ["a", "b"]}}, ["b"]),
+    "some picks": ({"type": "array", "items": {"enum": ["a", "b"]}, "minItems": 1}, ["b"]),
+    "list": ({"type": "array", "items": ITEM}, [5]),
+    "some items": ({"type": "array", "items": ITEM, "minItems": 1}, [5]),
+    "pair": ({"type": "array", "prefixItems": [{"type": "boolean"}, ITEM]}, [True, 5]),
+    "map": ({"type": "object", "additionalProperties": ITEM}, {"k": 5}),
+    "patterns": ({"patternProperties": {"^I_": ITEM}}, {"I_a": 5, "other": "x"}),
+    "object": ({"properties": {"n": ITEM}, "required": ["n"]}, {"n": 5}),
+    "union": ({"anyOf": [{"type": "boolean"}, ITEM, {"properties": {"n": ITEM}}]}, {"n": 5}),
+}
+
+
+@FORMS
+@pytest.mark.parametrize("kind", KINDS)
+async def test_an_unchanged_form_changes_nothing(form: Any, kind: str) -> None:
+    """Values stay as they are, and none is added: for every way a property can start."""
+    schema, value = KINDS[kind]
+    empty = {str: "", list: [], dict: {}}.get(type(value))
+    properties: dict[str, Any] = {}
+    initial: dict[str, Any] = {}
+    expected: dict[str, Any] = {}
+    required = []
+    for nullable, is_required in itertools.product((False, True), repeat=2):
+        node = {"anyOf": [schema, {"type": "null"}]} if nullable else schema
+        starts = [value]
+        if nullable or kind == "any":
+            starts.append(None)
+        if empty is not None and kind in ("text", "any length", "picks", "list", "map"):
+            starts.append(empty)
+        cases = [(f"{how} {start}", how, start) for start in starts for how in ("given", "default")]
+        if nullable or not is_required:
+            cases.append(("nothing", "", None))
+        for case, how, start in cases:
+            name = f"{case}{' nullable' * nullable}{' required' * is_required}"
+            properties[name] = {**node, "default": start} if how == "default" else node
+            if how == "given":
+                initial[name] = start
+            if is_required:
+                required.append(name)
+            if how or is_required:
+                expected[name] = start
+    target = {"type": "object", "properties": properties, "required": required}
+    assert target_for(target).validate(expected) == expected
+    assert await form(target, initial) == expected
+
+
+REFUSED = object()
+
+
+async def picked_and_left_empty(target: Any) -> tuple[Any, Any]:
+    """The results of both forms if the first kind is picked, and nothing entered in it."""
+    pytest.importorskip("textual")
+    from textual.widgets import Select
+
+    from promptantic.textual import FormApp
+
+    with create_pipe_input() as pipe:
+        pipe.send_text("1\n" + "\n" * 30 + "\x04")  # Ctrl-D: an empty answer isn't accepted
+        session: PromptSession[str] = PromptSession(input=pipe, output=DummyOutput())
+        form = fill_sequential(target, session=session, echo=lambda _: None)
+        try:
+            asked = await asyncio.wait_for(form, timeout=10)
+        except FormCancelledError:
+            asked = REFUSED
+    app = FormApp(target_for(target))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.query(Select).first().value = 0
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        shown = REFUSED if app.is_running else app.return_value
+    return asked, shown
+
+
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize("kind", [kind for kind in KINDS if kind != "boolean"])  # off: no
+async def test_a_variant_that_was_picked_and_left_empty(kind: str, required: bool) -> None:
+    """Only inputs without a value can be left out; the others are empty, or an error."""
+    other = {"type": "object", "properties": {"z": {"type": "string"}}, "required": ["z"]}
+    schema = {"type": "object", "properties": {"x": {"anyOf": [KINDS[kind][0], other]}}}
+    if required:
+        schema["required"] = ["x"]
+    empty: dict[str, Any] = {"any length": "", "picks": [], "list": [], "map": {}, "patterns": {}}
+    inputs = {"text", "date", "integer", "choice", "any", "union"}
+    expected = {"x": empty[kind]} if kind in empty else REFUSED
+    if kind in inputs and not required:
+        expected = {}
+    asked, shown = await picked_and_left_empty(schema)
+    assert asked == expected
+    # its first kind is a boolean, which is a switch there
+    assert shown == ({"x": False} if kind == "union" and required else expected)
+
+
+@FORMS
+@pytest.mark.parametrize(
+    ("kind", "value"),
+    [
+        (str, "a"),
+        (int, 5),
+        (bool, True),
+        (Literal["a", "b"], "b"),
+        (list[int], [5]),
+        (set[Literal["a", "b"]], {"b"}),
+        (tuple[bool, str], (True, "a")),
+        (dict[str, int], {"k": 5}),
+        (Creds, Creds(userName="u", password=SecretStr("p"))),
+        (int | Creds, 5),
+    ],
+)
+async def test_an_unchanged_instance_stays_as_it_is(form: Any, kind: Any, value: Any) -> None:
+    class Item(BaseModel):
+        plain: kind = value
+        nullable: kind | None = value
+        none: kind | None = None
+        needed: kind | None
+
+    for item in (
+        Item(needed=None),
+        Item(needed=value),
+        Item(nullable=None, none=value, needed=value),
+    ):
+        assert await form(Item, item) == item

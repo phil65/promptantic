@@ -34,7 +34,8 @@ API stable.
     becomes an `AnyNode`.
   - `values.py`: `parse_text()` (input text -> value), `field_errors()` (one field's
     own constraints, shown while typing), `variant_index()` (the union variant a starting
-    value belongs to, used by both renderers) and `format_checker()` (jsonschema's format
+    value belongs to, used by both renderers), `choice_index()` (use it to look up a choice:
+    `True == 1` in Python, but not in JSON) and `format_checker()` (jsonschema's format
     checks plus lenient `date-time` / `time` / `uri` checks, which jsonschema only has
     with its optional extras).
   - `check.py`: `check_schema()`: raises `SchemaError` for a JSON Schema with mistakes that
@@ -102,6 +103,10 @@ commit, pytest on push (`prek install` sets up all hook types).
   output=DummyOutput())` passed as `fill_sequential(session=...)`; wrap them in
   `asyncio.wait_for` (input the form doesn't accept is asked again forever). Textual forms
   use `App.run_test()` / pilot.
+- A form that is accepted unchanged changes no value and adds none (a field without a
+  starting value is left out, or `null` if it's required), and both renderers give the same
+  result. `test_an_unchanged_form_changes_nothing` checks this for every kind of node:
+  add new ones to its `KINDS`.
 - pytest config lives in the native `[tool.pytest]` table (pytest 9); markers:
   `slow`, `unit`, `integration`.
 

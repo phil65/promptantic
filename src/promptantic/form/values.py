@@ -159,6 +159,21 @@ def initial_value(node: FormNode) -> Any | Unset:
     return node.meta.default
 
 
+def same_json(a: Any, b: Any) -> bool:
+    """Whether two values are the same JSON: ``true`` isn't ``1``, as it is in Python."""
+    match a, b:
+        case list(), list():
+            return len(a) == len(b) and all(map(same_json, a, b, strict=True))
+        case dict(), dict():
+            return a.keys() == b.keys() and all(same_json(a[key], b[key]) for key in a)
+    return isinstance(a, bool) == isinstance(b, bool) and a == b
+
+
+def choice_index(node: ChoiceNode, value: Any) -> int | None:
+    """Which of the node's choices ``value`` is; ``None`` if it's none of them."""
+    return next((i for i, c in enumerate(node.choices) if same_json(c.value, value)), None)
+
+
 def variant_index(node: UnionNode, value: Any) -> int | None:
     """The variant a starting value belongs to; ``None`` for no variant (``null``).
 
@@ -231,12 +246,9 @@ def _mismatches(node: FormNode, value: Any, *, levels: int = 4, left: list[int])
                 found.append((0, 0, len(node.positions) - len(value), 0))
         case ObjectNode():
             declared = {prop.name: prop.node for prop in node.properties}
-            extra = [key for key in value if key not in declared]
-            if node.additional is None:
-                found.append((0, len(extra), 0, 0))
-            else:
-                found.append((0, 0, 0, len(extra)))
-                parts = [(node.additional, value[key]) for key in extra]
+            extra = [(node.value_node(key), value[key]) for key in value if key not in declared]
+            parts = [(part, item) for part, item in extra if part is not None]
+            found.append((0, len(extra) - len(parts), 0, len(parts)))
             parts += [(declared[key], value[key]) for key in value if key in declared]
         case UnionNode():
             found.append(
@@ -261,7 +273,7 @@ def _fits(node: FormNode, value: Any) -> bool:  # noqa: PLR0911
         case NullNode():
             return value is None
         case ChoiceNode():
-            return value in [choice.value for choice in node.choices]
+            return choice_index(node, value) is not None
         case ArrayNode() | TupleNode():
             return isinstance(value, list)
         case ObjectNode():
@@ -301,17 +313,126 @@ def empty_value(node: StringNode | NumberNode | AnyNode, initial: Any, *, option
     removed = format_text(node, initial) != ""
     if not removed and initial != "":
         return UNSET
-    if optional and (removed or node.meta.default == "" or field_errors(node, "")):
+    # pydantic fills in its default "", without a look at whether it's valid
+    is_default = node.meta.default == "" and node.meta.extensions.get("filled-in")
+    if optional and (removed or is_default or field_errors(node, "")):
         return UNSET
     if isinstance(node, StringNode) and not node.meta.extensions.get("decimal"):
         return ""
     raise FieldError("A value is required")
 
 
+def no_value(node: FormNode, *, optional: bool) -> Unset | None:
+    """What a field is while nothing is entered in it.
+
+    Args:
+        node: The field.
+        optional: It doesn't have to be there, and has no starting value.
+    """
+    return None if node.nullable and not optional else UNSET
+
+
+def empty_collection(
+    node: ArrayNode | ObjectNode, initial: Any, *, optional: bool, can_leave_out: bool
+) -> list[Any] | dict[str, Any] | Unset | None:
+    """The value of a list or map without entries.
+
+    Args:
+        node: The list or map.
+        initial: Its starting value.
+        optional: See :func:`no_value`.
+        can_leave_out: See :func:`can_be_left_out`.
+    """
+    if (initial is UNSET or initial is None) and (optional or node.nullable):
+        return no_value(node, optional=optional)
+    if can_leave_out and (
+        node.min_items if isinstance(node, ArrayNode) else node.min_properties
+    ):  # an empty one would be an error
+        return UNSET
+    return [] if isinstance(node, ArrayNode) else {}
+
+
+def _starts_as_empty_text(node: StringNode | NumberNode | AnyNode, initial: Any) -> bool:
+    """Whether a nullable field started with ``""``, which looks the same as ``null``.
+
+    It's kept as long as the field is empty, if it's a value the field can have.
+    """
+    return (
+        isinstance(node, StringNode)
+        and initial == ""
+        and format_text(node, initial) == ""
+        and not field_errors(node, initial)
+    )
+
+
+def text_value(
+    node: StringNode | NumberNode | AnyNode,
+    text: str,
+    initial: Any,
+    *,
+    optional: bool,
+    can_leave_out: bool,
+) -> Any | Unset:
+    """The value of a text input: of what was typed, or what an empty one stands for.
+
+    Args:
+        node: The field.
+        text: What's in the input.
+        initial: The field's starting value.
+        optional: See :func:`no_value`.
+        can_leave_out: See :func:`can_be_left_out`.
+
+    Raises:
+        FieldError: See :func:`parse_text` and :func:`empty_value`.
+    """
+    if (
+        isinstance(node, NumberNode)
+        and isinstance(initial, float)
+        and not math.isfinite(initial)
+        and text == format_text(node, initial)
+    ):
+        return initial
+    if text == "":
+        if optional or (node.nullable and not _starts_as_empty_text(node, initial)):
+            return no_value(node, optional=optional)
+        value = empty_value(node, initial, optional=can_leave_out)
+        if value is not UNSET:
+            return value
+    return parse_text(node, text)
+
+
 def can_be_left_out(node: FormNode, *, required: bool) -> bool:
     """Whether a property can be left out, without getting a value back as its default."""
     filled_in = node.meta.extensions.get("filled-in") and node.meta.default not in ("", None)
     return not required and not filled_in
+
+
+def variant_needs_value(variant: FormNode, *, can_leave_out: bool) -> bool:
+    """Whether a variant that was picked in an optional union has a value in any case.
+
+    There's no question whether to fill it in. Only an input can still stay empty, unless
+    empty text (or ``null``, if the union would get its default back) is a value, too.
+
+    Args:
+        variant: The variant's node.
+        can_leave_out: See :func:`can_be_left_out`, for the union.
+    """
+    match variant:
+        case StringNode(min_length=0) if not field_errors(variant, ""):
+            return True
+        case StringNode() | NumberNode() | AnyNode() | ChoiceNode() | UnionNode():
+            return variant.nullable and not can_leave_out
+        case _:
+            return True
+
+
+def key_error(node: ObjectNode, key: str) -> str | None:
+    """Why ``key`` can't be one of the object's free keys (``None``: it can)."""
+    if node.value_node(key) is not None:
+        return None
+    if node.key_patterns and not any(matches_pattern(p, key) for p in node.key_patterns):
+        return f"The key must match {' or '.join(node.key_patterns)}"
+    return "This key isn't allowed"
 
 
 def _is_json(text: str) -> bool:
@@ -329,7 +450,9 @@ def parse_text(node: StringNode | NumberNode | AnyNode, text: str) -> Any | Unse
         FieldError: ``text`` isn't a number (number fields) or JSON (free fields), or is
             a number (date fields).
     """
-    if text == "" and not (isinstance(node, StringNode) and node.min_length == 0):
+    if text == "" and (
+        node.nullable or not (isinstance(node, StringNode) and node.min_length == 0)
+    ):
         return UNSET
     match node:
         case StringNode():
@@ -382,8 +505,7 @@ def field_errors(node: FormNode, value: Any, *, python_patterns: bool = False) -
         case NumberNode():
             return _number_errors(node, value)
         case ChoiceNode():
-            allowed = [choice.value for choice in node.choices]
-            return [] if value in allowed else ["Pick one of the options"]
+            return ["Pick one of the options"] if choice_index(node, value) is None else []
         case ArrayNode():
             if not isinstance(value, list):
                 return ["Expected a list"]

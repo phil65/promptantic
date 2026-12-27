@@ -11,6 +11,7 @@ from promptantic.form import (
     ArrayNode,
     BooleanNode,
     ChoiceNode,
+    Meta,
     NullNode,
     NumberNode,
     ObjectNode,
@@ -19,6 +20,7 @@ from promptantic.form import (
     TupleNode,
     UnionNode,
     build_form,
+    key_error,
     target_for,
 )
 
@@ -349,3 +351,71 @@ def test_prefix_items_with_items_builds_tuple_with_rest() -> None:
     assert isinstance(open_tuple, TupleNode)
     assert open_tuple.rest is None
     assert open_tuple.allow_extra
+
+
+def test_pattern_properties() -> None:
+    text, number = {"type": "string"}, {"type": "integer"}
+
+    def build(**keywords: object) -> ObjectNode:
+        node = build_form({"type": "object", **keywords})
+        assert isinstance(node, ObjectNode)
+        return node
+
+    closed = build(patternProperties={"^S_": text}, additionalProperties=False)
+    assert closed.is_map
+    assert isinstance(closed.additional, StringNode)
+    assert key_error(closed, "S_a") is None
+    assert key_error(closed, "a") == "The key must match ^S_"
+    assert closed.value_node("a") is None
+    # without additionalProperties, other keys can have anything: so can one not known yet
+    others = build(patternProperties={"^S_": text})
+    assert isinstance(others.value_node("a"), AnyNode)
+    assert isinstance(others.additional, AnyNode)
+    patterns = {"^S_": text, "^T_": text, "^I_": number}
+    several = build(patternProperties=patterns, additionalProperties=False)
+    assert isinstance(several.additional, UnionNode)
+    assert [variant.label for variant in several.additional.variants] == ["string", "integer"]
+    anything = build(patternProperties={"^S_": {}}, additionalProperties=False)
+    assert isinstance(anything.additional, AnyNode)
+    nothing = build(patternProperties={"^S_": False}, additionalProperties=False)
+    assert nothing.additional is None
+    assert key_error(nothing, "S_a") == "This key isn't allowed"
+
+
+def test_the_key_says_what_its_value_can_be() -> None:
+    patterns = {
+        "^S_": {"type": "string"},
+        "long$": {"minLength": 5},
+        "^S_no": False,
+        r"^(?!a)b": {"type": "boolean"},  # not checked: look-around
+    }
+    node = build_form({"patternProperties": patterns, "additionalProperties": {"type": "integer"}})
+    assert isinstance(node, ObjectNode)
+    kinds = {key: node.value_node(key) for key in ("S_a", "S_long", "S_no", "b")}
+    assert kinds["S_a"] == StringNode(meta=Meta())
+    assert kinds["S_long"] == StringNode(meta=Meta(), min_length=5)  # both patterns
+    assert kinds["S_no"] is None
+    assert isinstance(kinds["b"], BooleanNode)
+    assert isinstance(node.additional, UnionNode)  # the key isn't known yet
+    assert len(node.additional.variants) == 4  # noqa: PLR2004
+
+    class Limits(BaseModel):
+        limits: dict[Annotated[str, Field(pattern="^a")], int]
+
+    [prop] = form_of(Limits).properties
+    assert isinstance(prop.node, ObjectNode)
+    assert isinstance(prop.node.additional, NumberNode)
+    assert key_error(prop.node, "b") == "The key must match ^a"
+
+
+def test_nullable_fields_keep_their_extensions() -> None:
+    class Names(BaseModel):
+        plain: str = Field("", json_schema_extra={"x-completions": ["a", "b"]})
+        nullable: str | None = Field(None, json_schema_extra={"x-completions": ["a", "b"]})
+        union: str | int | None = Field(None, json_schema_extra={"x-completions": ["a", "b"]})
+
+    for prop in form_of(Names).properties:
+        assert prop.node.meta.extensions["completions"] == ["a", "b"]
+    inner = {"type": "string", "x-path": True, "x-order": 1}
+    node = build_form({"anyOf": [inner, {"type": "null"}], "x-order": 2})
+    assert node.meta.extensions == {"path": True, "order": 2}

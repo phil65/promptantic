@@ -112,7 +112,7 @@ async def test_json_schema_gives_a_dict() -> None:
         await pilot.pause()
         app.action_submit()
         await pilot.pause()
-    assert app.return_value == {"name": "n", "count": 2, "tags": []}
+    assert app.return_value == {"name": "n", "count": 2}
 
 
 async def test_initial_values_and_cancel() -> None:
@@ -216,7 +216,7 @@ async def test_choices_without_default_start_empty() -> None:
         assert maybe.value is Select.NULL
         app.action_submit()
         await pilot.pause()
-    assert app.return_value == {"maybe": None}
+    assert app.return_value == {}
 
 
 class Either(BaseModel):
@@ -329,6 +329,8 @@ async def test_nullable_lists_and_maps_stay_none() -> None:
 async def test_half_filled_nullable_tuple_is_an_error() -> None:
     app = FormApp(target_for(Nullable))
     async with app.run_test() as pilot:
+        await pilot.pause()
+        app.query_one(Switch).value = True
         await pilot.pause()
         inputs(app)[-1].value = "2"
         await pilot.pause()
@@ -693,3 +695,126 @@ async def test_all_lines_of_a_pasted_text_are_kept() -> None:
     assert note.text == "first\nsecond\n\nthird"
     assert note.key.get_secret_value() == "-----BEGIN KEY-----\nabc\n-----END KEY-----"
     assert (note.number, note.data) == (5, {"a": 1})
+
+
+async def test_optional_parts_start_without_a_value() -> None:
+    text = {"type": "string"}
+    schema = {
+        "type": "object",
+        "properties": {
+            "flag": {"type": "boolean"},
+            "kind": {"type": ["boolean", "string"]},
+            "list": {"type": "array", "minItems": 1, "items": text},
+        },
+    }
+    app = FormApp(target_for(schema))
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        flag, kind = app.query(Select)
+        assert [flag.value, kind.value] == [Select.NULL, Select.NULL]
+        form = app.query(ObjectEditor).first()
+        await pilot.click(app.query_one(ListEditor).query_children(".pa-add").first())
+        await pilot.pause()
+        app.query(Input).last().value = "a"
+        flag.value = False
+        kind.value = 0
+        await pilot.pause()
+        assert form.get_value() == {"flag": False, "kind": False, "list": ["a"]}
+        await pilot.click(app.query_one(ListEditor).query(".pa-remove").first())
+        flag.value = Select.NULL
+        kind.value = Select.NULL
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == {}
+
+
+async def test_emptied_list_does_not_get_its_default_back() -> None:
+    class Item(BaseModel):
+        tags: Annotated[list[str], Field(min_length=1)] = ["a"]
+
+    app = FormApp(target_for(Item))
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        await pilot.click(app.query_one(ListEditor).query(".pa-remove").first())
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        assert app.is_running
+        assert _shown_errors(app)
+
+
+async def test_keys_have_to_match_the_patterns() -> None:
+    patterns = {"^S_": {"type": "string"}, "^I_": {"type": "integer"}}
+    schema = {"type": "object", "patternProperties": patterns, "additionalProperties": False}
+    app = FormApp(target_for(schema))
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        await pilot.click(app.query_one(MapEditor).query_children(".pa-add").first())
+        await pilot.pause()
+        app.query_one(Select).value = 1  # the kind of value: the key isn't known yet
+        await pilot.pause()
+        key, value = inputs(app)
+        key.value, value.value = "a", "5"
+        app.action_submit()
+        await pilot.pause()
+        assert _shown_errors(app) == ["The key must match ^S_ or ^I_"]
+        key.value = "I_a"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == {"I_a": 5}
+
+
+async def test_a_default_does_not_keep_the_key_from_choosing_the_editor() -> None:
+    patterns = {
+        "^A_": {"const": "fixed"},
+        "^I_": {"type": "integer", "default": 1},
+        "^S_": {"type": "string"},
+    }
+    schema = {"type": "object", "patternProperties": patterns, "additionalProperties": False}
+    app = FormApp(target_for(schema))
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        await pilot.click(app.query_one(MapEditor).query_children(".pa-add").first())
+        await pilot.pause()
+        for name in ("A_1", "I_1", "A_1", "I_1"):  # nothing is entered: it follows the key
+            inputs(app)[0].value = name
+            await pilot.pause()
+            assert [box.value for box in inputs(app)[1:]] == ([] if name == "A_1" else ["1"])
+        inputs(app)[1].value = "5"
+        await pilot.pause()
+        inputs(app)[0].value = "S_1"  # what was entered isn't lost
+        await pilot.pause()
+        assert inputs(app)[1].value == "5"
+        inputs(app)[0].value = "I_2"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == {"I_2": 5}
+
+
+async def test_the_key_of_a_new_entry_says_what_its_value_is() -> None:
+    schema = {"type": "object", "patternProperties": {"^I_": {"type": "integer"}, "^B_": False}}
+    app = FormApp(target_for(schema))
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        for name, text, kind in (("I_a", "5", "integer"), ("other", '"x"', "text")):
+            await pilot.click(app.query_one(MapEditor).query_children(".pa-add").first())
+            await pilot.pause()
+            inputs(app)[-2].focus()
+            await pilot.press(*name)
+            await pilot.pause()
+            assert app.focused is inputs(app)[-2]
+            value = inputs(app)[-1]
+            assert value.type == kind
+            value.value = text
+            await pilot.pause()
+        inputs(app)[-2].value = "I_b"  # the value that's there isn't lost
+        await pilot.pause()
+        assert inputs(app)[-1].value == '"x"'
+        inputs(app)[-2].value = "other"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == {"I_a": 5, "other": "x"}

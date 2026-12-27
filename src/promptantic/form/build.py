@@ -12,6 +12,7 @@ schemas say "or null" (``type: [..., "null"]``, a ``null`` variant, OpenAPI's
 
 from collections.abc import Mapping
 from dataclasses import replace
+from functools import cache
 from typing import TYPE_CHECKING, Any, cast
 
 from schemez.jsonschema_utils import (
@@ -43,6 +44,7 @@ from promptantic.form.nodes import (
     UnionNode,
     Variant,
 )
+from promptantic.form.values import matches_pattern
 
 
 if TYPE_CHECKING:
@@ -320,21 +322,46 @@ def _array(
     )
 
 
+def _values_by_key(
+    patterns: Mapping[str, JsonSchema], additional: Any, resolver: Resolver[Any]
+) -> Callable[[str], FormNode | None]:
+    """The node for a free key: of the patterns it matches, else of ``additionalProperties``."""
+
+    @cache
+    def build(matching: tuple[str, ...]) -> FormNode | None:
+        schemas = [patterns[pattern] for pattern in matching]
+        if not schemas:
+            schemas = [additional if isinstance(additional, Mapping | bool) else True]
+        if any(schema is False for schema in schemas):
+            return None
+        return _part(schemas[0] if len(schemas) == 1 else {"allOf": schemas}, resolver)
+
+    def value_node(key: str) -> FormNode | None:
+        matches = {pattern: matches_pattern(pattern, key) for pattern in patterns}
+        matching = tuple(pattern for pattern, match in matches.items() if match)
+        # None: it can't be checked, so the key is given the benefit of the doubt
+        unknown = [p for p, match in matches.items() if match is None and patterns[p] is not False]
+        return build(matching or tuple(unknown[:1]))
+
+    return value_node
+
+
 def _object(s: dict[str, Any], meta: Meta, nullable: bool, resolver: Resolver[Any]) -> ObjectNode:
     properties: Mapping[str, JsonSchema] = s.get("properties", {})
     names = s.get("required", ())
     required = set() if isinstance(names, bool) else set(names)
     additional = s.get("additionalProperties", UNSET)
     patterns: Mapping[str, JsonSchema] = s.get("patternProperties", {})
-    match additional:
-        case Mapping():
-            extra: JsonSchema | None = cast("JsonSchema", additional)
-        case True:
-            extra = True
-        case False:
-            extra = None
-        case _:  # absent: free keys only when nothing else is declared
-            extra = next(iter(patterns.values())) if patterns else (None if properties else True)
+    # what a free key can have, as long as it isn't known (false: it must not be there)
+    every = ({} if value is True else value for value in (*patterns.values(), additional))
+    kinds = list({repr(value): value for value in every if isinstance(value, Mapping)}.values())
+    extra: JsonSchema | None
+    if additional is True or (additional is UNSET and patterns):
+        extra = True  # also for the keys that no pattern matches
+    elif kinds:
+        extra = cast("JsonSchema", kinds[0] if len(kinds) == 1 else {"anyOf": kinds})
+    else:  # absent: free keys only when nothing else is declared
+        extra = None if properties or additional is False else True
 
     def build_properties() -> tuple[Property, ...]:
         return tuple(
@@ -353,6 +380,12 @@ def _object(s: dict[str, Any], meta: Meta, nullable: bool, resolver: Resolver[An
         nullable=nullable,
         build_properties=build_properties if properties else None,
         build_additional=(lambda: _part(extra, resolver)) if extra is not None else None,
+        build_value=_values_by_key(patterns, additional, resolver) if patterns else None,
+        key_patterns=(
+            tuple(pattern for pattern, value in patterns.items() if value is not False)
+            if additional is False
+            else ()
+        ),
         min_properties=s.get("minProperties"),
         max_properties=s.get("maxProperties"),
     )
@@ -386,7 +419,8 @@ def _alternatives(
 
     if len(variants) == 1:  # "X or null": the variant itself, with the outer labels
         schema, variant_resolver, _ = variants[0]
-        merged = {**schema, **{k: v for k, v in base.items() if k in _ANNOTATIONS}}
+        outer = {k: v for k, v in base.items() if k in _ANNOTATIONS or k.startswith("x-")}
+        merged = {**schema, **outer}
         node = _node_from(merged, variant_resolver)
         return _with_nullable(node, nullable=True) if nullable else node
 
