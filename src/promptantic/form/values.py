@@ -314,7 +314,7 @@ def empty_value(node: StringNode | NumberNode | AnyNode, initial: Any, *, option
     if not removed and initial != "":
         return UNSET
     # pydantic fills in its default "", without a look at whether it's valid
-    is_default = node.meta.default == "" and node.meta.extensions.get("filled-in")
+    is_default = node.meta.default == "" and node.meta.extensions.get("filled-in") is True
     if optional and (removed or is_default or field_errors(node, "")):
         return UNSET
     if isinstance(node, StringNode) and not node.meta.extensions.get("decimal"):
@@ -403,8 +403,29 @@ def text_value(
 
 def can_be_left_out(node: FormNode, *, required: bool) -> bool:
     """Whether a property can be left out, without getting a value back as its default."""
-    filled_in = node.meta.extensions.get("filled-in") and node.meta.default not in ("", None)
+    filled_in = node.meta.extensions.get("filled-in")
+    if filled_in is True and node.meta.default in ("", None):  # the same as leaving it out
+        filled_in = False
     return not required and not filled_in
+
+
+def variant_needs_value(variant: FormNode, *, can_leave_out: bool) -> bool:
+    """Whether a variant that was picked in an optional union has a value in any case.
+
+    There's no question whether to fill it in. Only an input can still stay empty, unless
+    empty text (or ``null``, if the union would get its default back) is a value, too.
+
+    Args:
+        variant: The variant's node.
+        can_leave_out: See :func:`can_be_left_out`, for the union.
+    """
+    match variant:
+        case StringNode(min_length=0) if not field_errors(variant, ""):
+            return True
+        case StringNode() | NumberNode() | AnyNode() | ChoiceNode() | UnionNode():
+            return variant.nullable and not can_leave_out
+        case _:
+            return True
 
 
 def key_error(node: ObjectNode, key: str) -> str | None:

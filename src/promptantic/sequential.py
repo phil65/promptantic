@@ -50,6 +50,7 @@ from promptantic.form import (
     target_for,
     text_value,
     variant_index,
+    variant_needs_value,
 )
 
 
@@ -543,9 +544,10 @@ class _Asker:
         # another variant than the starting value's starts empty
         start = initial if index == default else UNSET
         variant = variants[index].node
-        # it was picked: no question whether to fill it in, only an input can still stay empty
-        is_input = isinstance(variant, StringNode | NumberNode | AnyNode | ChoiceNode)
-        return await self.ask(variant, label, start, required=required or not is_input, depth=depth)
+        required = required or variant_needs_value(
+            variant, can_leave_out=can_be_left_out(node, required=required)
+        )
+        return await self.ask(variant, label, start, required=required, depth=depth)
 
     async def _kept[K: (str, int)](
         self, node: FormNode, label: str, suffix: str, entries: dict[K, Any]

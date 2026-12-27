@@ -367,9 +367,12 @@ def test_pattern_properties() -> None:
     assert key_error(closed, "S_a") is None
     assert key_error(closed, "a") == "The key must match ^S_"
     assert closed.value_node("a") is None
-    # without additionalProperties, other keys can have anything
-    assert isinstance(build(patternProperties={"^S_": text}).value_node("a"), AnyNode)
-    several = build(patternProperties={"^S_": text, "^T_": text, "^I_": number})
+    # without additionalProperties, other keys can have anything: so can one not known yet
+    others = build(patternProperties={"^S_": text})
+    assert isinstance(others.value_node("a"), AnyNode)
+    assert isinstance(others.additional, AnyNode)
+    patterns = {"^S_": text, "^T_": text, "^I_": number}
+    several = build(patternProperties=patterns, additionalProperties=False)
     assert isinstance(several.additional, UnionNode)
     assert [variant.label for variant in several.additional.variants] == ["string", "integer"]
     anything = build(patternProperties={"^S_": {}}, additionalProperties=False)

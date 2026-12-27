@@ -6,10 +6,7 @@ its part of the value is validated with that member alone. The whole value then 
 instance there, which pydantic keeps.
 """
 
-from functools import cached_property
 from typing import TYPE_CHECKING, Any
-
-from pydantic_core import SchemaValidator, core_schema
 
 from promptantic.form.nodes import ArrayNode, ObjectNode, TupleNode, UnionNode
 from promptantic.form.values import variant_index
@@ -29,25 +26,6 @@ type Picked = Mapping[Path, tuple[int, ...]]
 There's more than one for a path if a variant is a union itself. The variant that a starting
 value seems to belong to isn't picked: it's a guess, as long as the user leaves it as it is.
 """
-
-
-class UnionMember:
-    """A member of a union in a Python type; ``x-variant`` in the schema is its number."""
-
-    def __init__(
-        self, schema: core_schema.CoreSchema, config: core_schema.CoreConfig | None
-    ) -> None:
-        self.schema = schema
-        self.config = config
-        """Of the class that the union is a field of (e.g. ``strict``)."""
-        self.definitions: list[core_schema.CoreSchema] = []
-
-    @cached_property
-    def validator(self) -> SchemaValidator:
-        schema = self.schema
-        if self.definitions:
-            schema = core_schema.definitions_schema(schema, self.definitions)
-        return SchemaValidator(schema, self.config)
 
 
 def replace_picked(

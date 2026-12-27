@@ -16,6 +16,7 @@ from prompt_toolkit import PromptSession
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from pydantic import (
+    AfterValidator,
     AliasChoices,
     AliasPath,
     BaseModel,
@@ -39,6 +40,7 @@ import pytest
 
 from promptantic import SKIP_PROMPT_KEY
 from promptantic.form import (
+    FormCancelledError,
     FormValidationError,
     ObjectNode,
     build_form,
@@ -844,6 +846,54 @@ async def test_an_unchanged_form_changes_nothing(form: Any, kind: str) -> None:
     assert await form(target, initial) == expected
 
 
+REFUSED = object()
+
+
+async def picked_and_left_empty(target: Any) -> tuple[Any, Any]:
+    """The results of both forms if the first kind is picked, and nothing entered in it."""
+    pytest.importorskip("textual")
+    from textual.widgets import Select
+
+    from promptantic.textual import FormApp
+
+    with create_pipe_input() as pipe:
+        pipe.send_text("1\n" + "\n" * 30 + "\x04")  # Ctrl-D: an empty answer isn't accepted
+        session: PromptSession[str] = PromptSession(input=pipe, output=DummyOutput())
+        form = fill_sequential(target, session=session, echo=lambda _: None)
+        try:
+            asked = await asyncio.wait_for(form, timeout=10)
+        except FormCancelledError:
+            asked = REFUSED
+    app = FormApp(target_for(target))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.query(Select).first().value = 0
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        shown = REFUSED if app.is_running else app.return_value
+    return asked, shown
+
+
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize("kind", [kind for kind in KINDS if kind != "boolean"])  # off: no
+async def test_a_variant_that_was_picked_and_left_empty(kind: str, required: bool) -> None:
+    """Only inputs without a value can be left out; the others are empty, or an error."""
+    other = {"type": "object", "properties": {"z": {"type": "string"}}, "required": ["z"]}
+    schema = {"type": "object", "properties": {"x": {"anyOf": [KINDS[kind][0], other]}}}
+    if required:
+        schema["required"] = ["x"]
+    empty: dict[str, Any] = {"any length": "", "picks": [], "list": [], "map": {}, "patterns": {}}
+    inputs = {"text", "date", "integer", "choice", "any", "union"}
+    expected = {"x": empty[kind]} if kind in empty else REFUSED
+    if kind in inputs and not required:
+        expected = {}
+    asked, shown = await picked_and_left_empty(schema)
+    assert asked == expected
+    # its first kind is a boolean, which is a switch there
+    assert shown == ({"x": False} if kind == "union" and required else expected)
+
+
 @FORMS
 @pytest.mark.parametrize(
     ("kind", "value"),
@@ -934,3 +984,68 @@ async def test_values_of_default_factories_are_kept(form: Any) -> None:
     assert result.model_fields_set == set(Works.model_fields) - {"number", "given"}
     with pytest.raises(OSError):  # pydantic's call isn't caught  # noqa: PT011
         await form(Made)
+
+
+class Km(BaseModel):
+    value: float
+
+
+class Miles(BaseModel):
+    value: float
+
+
+def _no_miles(value: Any) -> Any:
+    if isinstance(value, Miles):
+        raise ValueError("no miles")  # noqa: TRY004
+    return value
+
+
+def _doubled(value: list[int]) -> list[int]:
+    return value * 2
+
+
+FACTORIES: dict[str, tuple[Any, Any, bool]] = {  # the type, the value, and if it's shown
+    "text": (str | None, "a", True),
+    "empty text": (str | None, "", True),
+    "none": (str | None, None, True),
+    "text that's too short": (Annotated[str, Field(min_length=2)] | None, "", False),
+    "empty list": (list[int], [], True),
+    "list that's too short": (Annotated[list[int], Field(min_length=2)], [1], False),
+    "another type": (list[int], (1, 2), False),
+    "changed by a validator": (Annotated[list[int], AfterValidator(_doubled)], [1], False),
+    "rejected": (Annotated[Km | Miles | None, AfterValidator(_no_miles)], Miles(value=5), False),
+    "first member": (Km | Miles | None, Km(value=5), True),
+    "other member": (Km | Miles | None, Miles(value=5), False),
+    "other member in a list": (list[Km | Miles], [Km(value=1), Miles(value=5)], False),
+    "other member in a map": (dict[str, Km | Miles], {"a": Miles(value=5)}, False),
+    "date": (dt.date | None, dt.date(2026, 1, 1), True),
+    "text like a date": (dt.date | str | None, "2026-01-01", False),
+    "date or text": (dt.date | str | None, dt.date(2026, 1, 1), False),
+    "float": (int | float | None, 5.0, True),
+    "set": (set[int], {1, 2}, True),
+}
+
+
+@FORMS
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("name", FACTORIES)
+async def test_an_unchanged_form_keeps_what_a_factory_gives(
+    form: Any, name: str, strict: bool
+) -> None:
+    kind, value, shown = FACTORIES[name]
+    made: list[Any] = []
+
+    def factory() -> Any:
+        made.append(value)
+        return value
+
+    class Item(BaseModel):
+        model_config = ConfigDict(strict=strict)
+        day: dt.date = dt.date(2026, 1, 1)
+        x: kind = Field(default_factory=factory)
+
+    result = await form(Item)
+    assert repr(result.x) == repr(value)
+    assert ("x" in result.model_fields_set) is shown
+    if shown:
+        assert len(made) == 1  # otherwise pydantic makes another one
