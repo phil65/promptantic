@@ -112,7 +112,7 @@ async def test_json_schema_gives_a_dict() -> None:
         await pilot.pause()
         app.action_submit()
         await pilot.pause()
-    assert app.return_value == {"name": "n", "count": 2, "tags": []}
+    assert app.return_value == {"name": "n", "count": 2}
 
 
 async def test_initial_values_and_cancel() -> None:
@@ -216,7 +216,7 @@ async def test_choices_without_default_start_empty() -> None:
         assert maybe.value is Select.NULL
         app.action_submit()
         await pilot.pause()
-    assert app.return_value == {"maybe": None}
+    assert app.return_value == {}
 
 
 class Either(BaseModel):
@@ -329,6 +329,8 @@ async def test_nullable_lists_and_maps_stay_none() -> None:
 async def test_half_filled_nullable_tuple_is_an_error() -> None:
     app = FormApp(target_for(Nullable))
     async with app.run_test() as pilot:
+        await pilot.pause()
+        app.query_one(Switch).value = True
         await pilot.pause()
         inputs(app)[-1].value = "2"
         await pilot.pause()

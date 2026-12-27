@@ -103,6 +103,10 @@ commit, pytest on push (`prek install` sets up all hook types).
   output=DummyOutput())` passed as `fill_sequential(session=...)`; wrap them in
   `asyncio.wait_for` (input the form doesn't accept is asked again forever). Textual forms
   use `App.run_test()` / pilot.
+- A form that is accepted unchanged changes no value and adds none (a field without a
+  starting value is left out, or `null` if it's required), and both renderers give the same
+  result. `test_an_unchanged_form_changes_nothing` checks this for every kind of node:
+  add new ones to its `KINDS`.
 - pytest config lives in the native `[tool.pytest]` table (pytest 9); markers:
   `slow`, `unit`, `integration`.
 

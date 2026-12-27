@@ -7,6 +7,7 @@ from dataclasses import dataclass
 import datetime as dt
 from decimal import Decimal
 from enum import Enum
+import itertools
 from typing import Annotated, Any, Literal, TypedDict
 import warnings
 from zoneinfo import ZoneInfo, available_timezones
@@ -45,7 +46,7 @@ from promptantic.sequential import fill_sequential
 async def sequential(target: Any, initial: Any = None) -> Any:
     """The form's result with every prompt accepted as it is."""
     with create_pipe_input() as pipe:
-        pipe.send_text("\n" * 20)
+        pipe.send_text("\n" * 100)
         session: PromptSession[str] = PromptSession(input=pipe, output=DummyOutput())
         form = fill_sequential(target, session=session, initial=initial, echo=lambda _: None)
         return await asyncio.wait_for(form, timeout=10)
@@ -460,7 +461,7 @@ async def test_generic_secret_values_are_not_shown() -> None:
 
     shown: list[str] = []
     with create_pipe_input() as pipe:
-        pipe.send_text("\n" * 20)
+        pipe.send_text("\n" * 100)
         session: PromptSession[str] = PromptSession(input=pipe, output=DummyOutput())
         original = session.prompt_async
 
@@ -757,7 +758,7 @@ async def test_optional_parts_keep_what_is_given(form: Any) -> None:
             "tags": {"type": "array", "items": {"type": "string"}},
         },
     }
-    assert await form(schema) == {"flag": False, "pair": [None], "tags": []}
+    assert await form(schema) == {"flag": False, "pair": [None]}
     values = {
         "object": {"street": "s"},
         "picks": ["b"],
@@ -780,3 +781,89 @@ async def test_boolean_with_a_default_factory(form: Any) -> None:
 
     assert await form(Flag) == Flag(on=True)
     assert await form(Flag, {"on": False}) == Flag(on=False)
+
+
+ITEM = {"type": "integer"}
+KINDS: dict[str, tuple[Any, Any]] = {  # the schema, and a value
+    "text": ({"type": "string"}, "a"),
+    "any length": ({"type": "string", "minLength": 0}, "a"),
+    "date": ({"type": "string", "format": "date"}, "2026-01-02"),
+    "integer": (ITEM, 5),
+    "boolean": ({"type": "boolean"}, False),
+    "choice": ({"enum": ["a", "b"]}, "b"),
+    "any": ({"description": "JSON"}, [1]),
+    "picks": ({"type": "array", "items": {"enum": ["a", "b"]}}, ["b"]),
+    "some picks": ({"type": "array", "items": {"enum": ["a", "b"]}, "minItems": 1}, ["b"]),
+    "list": ({"type": "array", "items": ITEM}, [5]),
+    "some items": ({"type": "array", "items": ITEM, "minItems": 1}, [5]),
+    "pair": ({"type": "array", "prefixItems": [{"type": "boolean"}, ITEM]}, [True, 5]),
+    "map": ({"type": "object", "additionalProperties": ITEM}, {"k": 5}),
+    "patterns": ({"patternProperties": {"^I_": ITEM}}, {"I_a": 5, "other": "x"}),
+    "object": ({"properties": {"n": ITEM}, "required": ["n"]}, {"n": 5}),
+    "union": ({"anyOf": [{"type": "boolean"}, ITEM, {"properties": {"n": ITEM}}]}, {"n": 5}),
+}
+
+
+@FORMS
+@pytest.mark.parametrize("kind", KINDS)
+async def test_an_unchanged_form_changes_nothing(form: Any, kind: str) -> None:
+    """Values stay as they are, and none is added: for every way a property can start."""
+    schema, value = KINDS[kind]
+    empty = {str: "", list: [], dict: {}}.get(type(value))
+    properties: dict[str, Any] = {}
+    initial: dict[str, Any] = {}
+    expected: dict[str, Any] = {}
+    required = []
+    for nullable, is_required in itertools.product((False, True), repeat=2):
+        node = {"anyOf": [schema, {"type": "null"}]} if nullable else schema
+        starts = [value]
+        if nullable or kind == "any":
+            starts.append(None)
+        if empty is not None and kind in ("text", "any length", "picks", "list", "map"):
+            starts.append(empty)
+        cases = [(f"{how} {start}", how, start) for start in starts for how in ("given", "default")]
+        if nullable or not is_required:
+            cases.append(("nothing", "", None))
+        for case, how, start in cases:
+            name = f"{case}{' nullable' * nullable}{' required' * is_required}"
+            properties[name] = {**node, "default": start} if how == "default" else node
+            if how == "given":
+                initial[name] = start
+            if is_required:
+                required.append(name)
+            if how or is_required:
+                expected[name] = start
+    target = {"type": "object", "properties": properties, "required": required}
+    assert target_for(target).validate(expected) == expected
+    assert await form(target, initial) == expected
+
+
+@FORMS
+@pytest.mark.parametrize(
+    ("kind", "value"),
+    [
+        (str, "a"),
+        (int, 5),
+        (bool, True),
+        (Literal["a", "b"], "b"),
+        (list[int], [5]),
+        (set[Literal["a", "b"]], {"b"}),
+        (tuple[bool, str], (True, "a")),
+        (dict[str, int], {"k": 5}),
+        (Creds, Creds(userName="u", password=SecretStr("p"))),
+        (int | Creds, 5),
+    ],
+)
+async def test_an_unchanged_instance_stays_as_it_is(form: Any, kind: Any, value: Any) -> None:
+    class Item(BaseModel):
+        plain: kind = value
+        nullable: kind | None = value
+        none: kind | None = None
+        needed: kind | None
+
+    for item in (
+        Item(needed=None),
+        Item(needed=value),
+        Item(nullable=None, none=value, needed=value),
+    ):
+        assert await form(Item, item) == item

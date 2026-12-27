@@ -9,8 +9,8 @@ they are, never parsed as Textual markup (:func:`_content`), and nested parts ar
 built when they're needed (:meth:`Editor.child_editor`): a schema can contain itself.
 """
 
+from dataclasses import replace
 from enum import Enum
-import math
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
 
 from rich.highlighter import Highlighter
@@ -36,13 +36,13 @@ from promptantic.form import (
     UnionNode,
     can_be_left_out,
     choice_index,
-    empty_value,
+    empty_collection,
     field_errors,
     format_text,
     key_error,
-    parse_text,
+    no_value,
     plain_text,
-    starts_as_empty_text,
+    text_value,
     variant_index,
 )
 
@@ -165,14 +165,9 @@ class Editor(Widget):
         """The editor for ``path`` inside this editor, or :data:`OTHER_VARIANT`."""
         return self
 
-    @property
-    def _null_when_empty(self) -> bool:
-        """An empty list or map is still the ``null`` (or missing value) it started as."""
-        return self.node.nullable and (self.initial is UNSET or self.initial is None)
-
-    def _left_out_when_empty(self, minimum: int | None) -> bool:
-        """Whether a list or map without entries is no value, as it needs ``minimum``."""
-        return bool(minimum) and (self.optional or self.can_leave_out)
+    def _nothing(self) -> Unset | None:
+        """The value while nothing is entered."""
+        return no_value(self.node, optional=self.optional)
 
     def show_errors(self, messages: list[str]) -> None:
         errors = self.query_children(".pa-errors").first(Static)
@@ -216,7 +211,7 @@ class Editor(Widget):
             path: Its path in the value.
             initial: Its starting value, or :data:`UNSET`.
             required: Whether the value must have this part. An optional one without a
-                starting value starts without a value (an object: switched off).
+                starting value starts without a value (an object or tuple: switched off).
             opened: The user asked for this part: build it in any case.
         """
         given = initial is not UNSET
@@ -228,14 +223,17 @@ class Editor(Widget):
                 off = (node.nullable or optional) and not isinstance(initial, dict)
                 section = not off
             case TupleNode():
-                section = True
+                section = not (node.nullable or optional) or isinstance(initial, list | tuple)
             case _:
                 section = False
         if section and not opened and not self._builds_section(node, given=given):
             closed = ClosedEditor(node, path, initial, self._register)
             closed.optional = optional
             return closed
-        editor = make_editor(node, path, initial, self._register)
+        if isinstance(node, TupleNode) and optional:
+            editor: Editor = SwitchedEditor(node, path, initial, self._register)
+        else:
+            editor = make_editor(node, path, initial, self._register)
         editor.optional = optional
         return editor
 
@@ -287,6 +285,8 @@ def make_editor(  # noqa: PLR0911
             return NullEditor(node, path, initial, register)
         case ArrayNode() if node.multi_choice:
             return MultiChoiceEditor(node, path, initial, register)
+        case TupleNode(nullable=True):
+            return SwitchedEditor(node, path, initial, register)
         case ArrayNode() | TupleNode():
             return ListEditor(node, path, initial, register)
         case ObjectNode() if node.is_map:
@@ -354,12 +354,11 @@ class TextEditor(Editor):
 
     def compose(self) -> ComposeResult:
         node = self.node
-        self._initial_text = format_text(node, self.initial)
         input_type = "text"
         if isinstance(node, NumberNode):
             input_type = "integer" if node.integer else "number"
         yield _Input(
-            self._initial_text,
+            format_text(node, self.initial),
             is_json=isinstance(node, AnyNode)
             or (isinstance(node, StringNode) and node.content_media_type == "application/json"),
             placeholder=plain_text(_hint(node)),
@@ -373,21 +372,13 @@ class TextEditor(Editor):
         yield self.errors_widget()
 
     def get_value(self) -> Any | Unset:
-        text = self.query_one(Input).value
-        if (
-            isinstance(self.node, NumberNode)
-            and isinstance(self.initial, float)
-            and not math.isfinite(self.initial)
-            and text == self._initial_text
-        ):
-            return self.initial
-        if text == "":
-            if self.node.nullable and not starts_as_empty_text(self.node, self.initial):
-                return None
-            value = empty_value(self.node, self.initial, optional=self.can_leave_out)
-            if value is not UNSET:
-                return value
-        return parse_text(self.node, text)
+        return text_value(
+            self.node,
+            self.query_one(Input).value,
+            self.initial,
+            optional=self.optional,
+            can_leave_out=self.can_leave_out,
+        )
 
     def on_input_changed(self, event: Input.Changed) -> None:
         event.stop()
@@ -415,9 +406,7 @@ class BooleanEditor(Editor):
     def get_value(self) -> Any | Unset:
         if self._can_be_empty:
             value = self.query_one(Select).value
-            if value is Select.NULL:
-                return None if self.node.nullable else UNSET
-            return value
+            return self._nothing() if value is Select.NULL else value
         return self.query_one(Switch).value
 
 
@@ -450,7 +439,7 @@ class ChoiceEditor(Editor):
             return self.node.choices[0].value
         index = self.query_one(Select).value
         if index is Select.NULL:
-            return None if self.node.nullable else UNSET
+            return self._nothing()
         return self.node.choices[cast("int", index)].value
 
     def on_select_changed(self, event: Select.Changed) -> None:
@@ -475,11 +464,9 @@ class MultiChoiceEditor(Editor):
     def get_value(self) -> Any | Unset:
         items = cast("ChoiceNode", self.node.items)
         selected = sorted(self.query_one(SelectionList).selected)
-        if not selected and self._null_when_empty:
-            return None
-        if not selected and self._left_out_when_empty(self.node.min_items):
-            return UNSET
-        return [items.choices[i].value for i in selected]
+        return [items.choices[i].value for i in selected] or empty_collection(
+            self.node, self.initial, optional=self.optional, can_leave_out=self.can_leave_out
+        )
 
 
 class NullEditor(Editor):
@@ -490,7 +477,7 @@ class NullEditor(Editor):
         yield self.errors_widget()
 
     def get_value(self) -> Any | Unset:
-        return None
+        return UNSET if self.optional else None
 
 
 class _Row(Horizontal):
@@ -578,21 +565,17 @@ class ListEditor(Editor):
     def get_value(self) -> Any | Unset:
         entered = [editor.get_value() for editor in self._editors()]
         values = [None if value is UNSET else value for value in entered]
+        if isinstance(self.node, ArrayNode):
+            return values or empty_collection(
+                self.node, self.initial, optional=self.optional, can_leave_out=self.can_leave_out
+            )
         if (
-            isinstance(self.node, TupleNode)
-            and self.node.rest is None
+            self.node.rest is None
             and self.node.allow_extra
             and isinstance(self.initial, list | tuple)
         ):
             values.extend(self.initial[len(self.node.positions) :])
-        empty = not values or (
-            isinstance(self.node, TupleNode) and values.count(None) == len(values)
-        )
-        if empty and self._null_when_empty:
-            return None
-        if values:  # the positions of a tuple
-            return UNSET if empty and self.optional else values
-        return UNSET if self._left_out_when_empty(self.node.min_items) else values
+        return values
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
@@ -668,11 +651,9 @@ class MapEditor(Editor):
                 result[key] = None if value is UNSET else value
             elif not (value is UNSET or value is None or value is False or value in ([], {})):
                 raise FieldError("Enter a key for every entry")  # not for a row left empty
-        if not result and self._null_when_empty:
-            return None
-        if not result and self._left_out_when_empty(self.node.min_properties):
-            return UNSET
-        return result
+        return result or empty_collection(
+            self.node, self.initial, optional=self.optional, can_leave_out=self.can_leave_out
+        )
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
@@ -790,7 +771,7 @@ class ObjectEditor(Editor):
 
     def get_value(self) -> Any | Unset:
         if not self._enabled():
-            return None if self.node.nullable else UNSET
+            return self._nothing()
         result: dict[str, Any] = {}
         if isinstance(self.initial, dict):
             # keep the extra starting values (no editor for them), if free keys are allowed
@@ -821,7 +802,7 @@ class ObjectEditor(Editor):
 class UnionEditor(Editor):
     """Pick the kind first, then fill that kind's editor.
 
-    An optional one without a starting value starts with no kind.
+    One that can be ``null`` or left out starts with no kind, unless it has a value.
     """
 
     node: UnionNode
@@ -845,7 +826,8 @@ class UnionEditor(Editor):
 
     def _initial_variant(self) -> int | Any:
         """The variant the initial value belongs to (:func:`variant_index`)."""
-        index = None if self.optional else variant_index(self.node, self.initial)
+        nothing = self.initial is UNSET and (self.optional or self.node.nullable)
+        index = None if nothing else variant_index(self.node, self.initial)
         return Select.NULL if index is None else index
 
     def _active_editor(self) -> Editor | None:
@@ -888,7 +870,7 @@ class UnionEditor(Editor):
     def get_value(self) -> Any | Unset:
         active = self._active_editor()
         if active is None:
-            return None if self.node.nullable else UNSET
+            return self._nothing()
         return active.get_value()
 
     async def on_select_changed(self, event: Select.Changed) -> None:
@@ -962,6 +944,60 @@ class ClosedEditor(Editor):
 
     def resolve(self, path: Path) -> Resolved:
         return self if self._editor is None else self._editor.resolve(path)
+
+
+class SwitchedEditor(ClosedEditor):
+    """A tuple that may be ``null`` or left out: a switch, and its positions while it's on.
+
+    Empty positions can't tell: some have a value from the start (a boolean, a default).
+    """
+
+    node: TupleNode
+    DEFAULT_CSS = """
+    SwitchedEditor > .pa-toggle { height: auto; }
+    SwitchedEditor > .pa-fields.-off { display: none; }
+    """
+
+    def compose(self) -> ComposeResult:
+        on = isinstance(self.initial, list | tuple)
+        with Horizontal(classes="pa-toggle"):
+            yield Switch(value=on, classes="pa-enabled")
+            yield Label(_content(self.heading or self.node.meta.title or "Fill in"))
+        self._holder = Vertical(classes="pa-fields")
+        self._holder.styles.height = "auto"
+        self._holder.set_class(not on, "-off")
+        with self._holder:
+            if on:
+                yield self._build()
+        yield self.errors_widget()
+
+    def _build(self) -> Editor:
+        node = replace(self.node, nullable=False)
+        self._editor = ListEditor(node, self.path, self.initial, self._register)
+        return self._editor
+
+    def _enabled(self) -> bool:
+        return self.query_children(".pa-toggle").first().query_children(Switch).first().value
+
+    async def on_switch_changed(self, event: Switch.Changed) -> None:
+        if event.switch.parent is None or event.switch.parent.parent is not self:
+            return
+        event.stop()
+        self._holder.set_class(not event.value, "-off")
+        if event.value and self._editor is None:
+            await self._holder.mount(self._build())
+
+    def get_value(self) -> Any | Unset:
+        return super().get_value() if self._enabled() else self._nothing()
+
+    def child_editors(self) -> list[Editor]:
+        return super().child_editors() if self._enabled() else []
+
+    def _handles(self, part: str | int) -> bool:
+        return self._enabled() and super()._handles(part)
+
+    def resolve(self, path: Path) -> Resolved:
+        return super().resolve(path) if self._enabled() else self
 
 
 def _section(title: str, body: Widget, *, collapsed: bool) -> Collapsible:

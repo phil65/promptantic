@@ -313,14 +313,46 @@ def empty_value(node: StringNode | NumberNode | AnyNode, initial: Any, *, option
     removed = format_text(node, initial) != ""
     if not removed and initial != "":
         return UNSET
-    if optional and (removed or node.meta.default == "" or field_errors(node, "")):
+    # pydantic fills in its default "", without a look at whether it's valid
+    is_default = node.meta.default == "" and node.meta.extensions.get("filled-in")
+    if optional and (removed or is_default or field_errors(node, "")):
         return UNSET
     if isinstance(node, StringNode) and not node.meta.extensions.get("decimal"):
         return ""
     raise FieldError("A value is required")
 
 
-def starts_as_empty_text(node: StringNode | NumberNode | AnyNode, initial: Any) -> bool:
+def no_value(node: FormNode, *, optional: bool) -> Unset | None:
+    """What a field is while nothing is entered in it.
+
+    Args:
+        node: The field.
+        optional: It doesn't have to be there, and has no starting value.
+    """
+    return None if node.nullable and not optional else UNSET
+
+
+def empty_collection(
+    node: ArrayNode | ObjectNode, initial: Any, *, optional: bool, can_leave_out: bool
+) -> list[Any] | dict[str, Any] | Unset | None:
+    """The value of a list or map without entries.
+
+    Args:
+        node: The list or map.
+        initial: Its starting value.
+        optional: See :func:`no_value`.
+        can_leave_out: See :func:`can_be_left_out`.
+    """
+    if (initial is UNSET or initial is None) and (optional or node.nullable):
+        return no_value(node, optional=optional)
+    if can_leave_out and (
+        node.min_items if isinstance(node, ArrayNode) else node.min_properties
+    ):  # an empty one would be an error
+        return UNSET
+    return [] if isinstance(node, ArrayNode) else {}
+
+
+def _starts_as_empty_text(node: StringNode | NumberNode | AnyNode, initial: Any) -> bool:
     """Whether a nullable field started with ``""``, which looks the same as ``null``.
 
     It's kept as long as the field is empty, if it's a value the field can have.
@@ -331,6 +363,42 @@ def starts_as_empty_text(node: StringNode | NumberNode | AnyNode, initial: Any) 
         and format_text(node, initial) == ""
         and not field_errors(node, initial)
     )
+
+
+def text_value(
+    node: StringNode | NumberNode | AnyNode,
+    text: str,
+    initial: Any,
+    *,
+    optional: bool,
+    can_leave_out: bool,
+) -> Any | Unset:
+    """The value of a text input: of what was typed, or what an empty one stands for.
+
+    Args:
+        node: The field.
+        text: What's in the input.
+        initial: The field's starting value.
+        optional: See :func:`no_value`.
+        can_leave_out: See :func:`can_be_left_out`.
+
+    Raises:
+        FieldError: See :func:`parse_text` and :func:`empty_value`.
+    """
+    if (
+        isinstance(node, NumberNode)
+        and isinstance(initial, float)
+        and not math.isfinite(initial)
+        and text == format_text(node, initial)
+    ):
+        return initial
+    if text == "":
+        if optional or (node.nullable and not _starts_as_empty_text(node, initial)):
+            return no_value(node, optional=optional)
+        value = empty_value(node, initial, optional=can_leave_out)
+        if value is not UNSET:
+            return value
+    return parse_text(node, text)
 
 
 def can_be_left_out(node: FormNode, *, required: bool) -> bool:

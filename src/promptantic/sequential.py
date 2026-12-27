@@ -8,7 +8,6 @@ them in at all. After the last field the whole value is validated; on problems t
 listed and the form is asked again, with everything entered so far as the defaults.
 """
 
-import math
 from typing import TYPE_CHECKING, Any
 
 from prompt_toolkit import PromptSession
@@ -36,15 +35,15 @@ from promptantic.form import (
     build_form,
     can_be_left_out,
     choice_index,
-    empty_value,
+    empty_collection,
     field_errors,
     format_text,
     key_error,
-    parse_text,
+    no_value,
     plain_text,
     starting_value,
-    starts_as_empty_text,
     target_for,
+    text_value,
     variant_index,
 )
 
@@ -137,7 +136,7 @@ class _Asker:
             case ChoiceNode():
                 return await self._choice(node, label, initial, required=required)
             case NullNode():
-                return None
+                return UNSET if _starts_left_out(initial, required=required) else None
             case ArrayNode() if node.multi_choice:
                 return await self._multi_choice(node, label, initial, required=required)
             case ArrayNode():
@@ -195,21 +194,15 @@ class _Asker:
             self.echo(f"  ({node.meta.description})")
         allow_empty = not required or node.nullable
         default = format_text(node, initial)
-        non_finite = (
-            isinstance(node, NumberNode)
-            and isinstance(initial, float)
-            and not math.isfinite(initial)
-        )
 
         def parse(text: str) -> Any | Unset:
-            if non_finite and text == default:
-                return initial
-            if text == "" and (not node.nullable or starts_as_empty_text(node, initial)):
-                optional = can_be_left_out(node, required=required)
-                value = empty_value(node, initial, optional=optional)
-                if value is not UNSET:
-                    return value
-            return parse_text(node, text)
+            return text_value(
+                node,
+                text,
+                initial,
+                optional=_starts_left_out(initial, required=required),
+                can_leave_out=can_be_left_out(node, required=required),
+            )
 
         def check(text: str) -> None:
             value = parse(text)
@@ -229,25 +222,24 @@ class _Asker:
             text = await self._prompt(label, default=default, validator=check, secret=secret)
         finally:
             app.clipboard = clipboard
-        value = parse(text)
-        return None if value is UNSET and node.nullable and required else value
+        return parse(text)
 
     async def _boolean(
         self, node: BooleanNode, label: str, initial: Any, *, required: bool
     ) -> bool | Unset | None:
-        optional = node.nullable or _starts_left_out(initial, required=required)
+        optional = _starts_left_out(initial, required=required)
         default = {True: "y", False: "n"}.get(initial, "") if isinstance(initial, bool) else ""
 
         def check(text: str) -> None:
             answer = text.strip().lower()
-            if answer in _YES or answer in _NO or (answer == "" and optional):
+            if answer in _YES or answer in _NO or (answer == "" and (optional or node.nullable)):
                 return
             raise FieldError("Answer y or n")
 
         answer = await self._prompt(f"{label} [y/n]", default=default, validator=check)
         answer = answer.strip().lower()
         if answer == "":
-            return None if node.nullable else UNSET
+            return no_value(node, optional=optional)
         return answer in _YES
 
     async def _choice(self, node: ChoiceNode, label: str, initial: Any, *, required: bool) -> Any:
@@ -257,7 +249,9 @@ class _Asker:
         index = await self._pick(
             label, labels, choice_index(node, initial), optional=node.nullable or not required
         )
-        return (None if node.nullable else UNSET) if index is None else node.choices[index].value
+        if index is None:
+            return no_value(node, optional=_starts_left_out(initial, required=required))
+        return node.choices[index].value
 
     async def _pick(
         self, label: str, labels: list[str], default: int | None, *, optional: bool
@@ -297,21 +291,20 @@ class _Asker:
 
         text = await self._prompt("Choices", default=default, validator=parse)
         picked = [values[i] for i in parse(text)]
-        if picked:
-            return picked
-        return _empty(node, initial, required=required, minimum=node.min_items)
+        return picked or _empty(node, initial, required=required)
 
     async def _array(
         self, node: ArrayNode, label: str, initial: Any, *, required: bool, depth: int
     ) -> list[Any] | Unset | None:
+        optional = _starts_left_out(initial, required=required)
         if (
-            (node.nullable or _starts_left_out(initial, required=required))
+            (node.nullable or optional)
             and node.min_items
             and not await self._confirm(
                 f"Fill in {label or 'this'}", default=isinstance(initial, list)
             )
         ):
-            return None if node.nullable else UNSET
+            return no_value(node, optional=optional)
         items: list[Any] = []
         start = dict(enumerate(initial)) if isinstance(initial, list) else {}
         for value in (await self._kept(node.items, label, "[{}]", start)).values():
@@ -326,16 +319,16 @@ class _Asker:
                 node.items, f"{label}[{len(items)}]", UNSET, required=True, depth=depth + 1
             )
             items.append(None if item is UNSET else item)
-        return None if not items and _null_when_empty(node, initial) else items
+        return items or _empty(node, initial, required=required)
 
     async def _tuple(
         self, node: TupleNode, label: str, initial: Any, *, required: bool, depth: int
     ) -> list[Any] | Unset | None:
-        optional = node.nullable or _starts_left_out(initial, required=required)
-        if optional and not await self._confirm(
+        optional = _starts_left_out(initial, required=required)
+        if (node.nullable or optional) and not await self._confirm(
             f"Fill in {label or 'this'}", default=isinstance(initial, list | tuple)
         ):
-            return None if node.nullable else UNSET
+            return no_value(node, optional=optional)
         items: list[Any] = [
             await self.ask(p, f"{label}[{i}]", _at(initial, i), required=True, depth=depth)
             for i, p in enumerate(node.positions)
@@ -389,19 +382,17 @@ class _Asker:
                 required=True,
                 depth=depth + 1,
             )
-        if result:
-            return result
-        return _empty(node, initial, required=required, minimum=node.min_properties)
+        return result or _empty(node, initial, required=required)
 
     async def _object(
         self, node: ObjectNode, label: str, initial: Any, *, required: bool, depth: int
     ) -> Any | Unset:
         # an optional object is asked for first: it may contain itself without end
-        optional = node.nullable or _starts_left_out(initial, required=required)
-        if optional and not await self._confirm(
+        optional = _starts_left_out(initial, required=required)
+        if (node.nullable or optional) and not await self._confirm(
             f"Fill in {label or 'this'}", default=isinstance(initial, dict)
         ):
-            return None if node.nullable else UNSET
+            return no_value(node, optional=optional)
         if label:
             self.echo(f"{label}:")
         values = initial if isinstance(initial, dict) else {}
@@ -437,7 +428,7 @@ class _Asker:
             label or "Kind", [v.label for v in variants], default, optional=optional
         )
         if index is None:
-            return None if node.nullable else UNSET
+            return no_value(node, optional=_starts_left_out(initial, required=required))
         # another variant than the starting value's starts empty
         start = initial if index == default else UNSET
         return await self.ask(variants[index].node, label, start, required=required, depth=depth)
@@ -491,22 +482,13 @@ def _starts_left_out(initial: Any, *, required: bool) -> bool:
     return not required and initial is UNSET
 
 
-def _empty(
-    node: ArrayNode | ObjectNode, initial: Any, *, required: bool, minimum: int | None
-) -> Any:
-    """The value of a list or map without entries, of which it needs ``minimum``."""
-    if _null_when_empty(node, initial):
-        return None
-    if minimum and (
-        _starts_left_out(initial, required=required) or can_be_left_out(node, required=required)
-    ):
-        return UNSET
-    return {} if isinstance(node, ObjectNode) else []
-
-
-def _null_when_empty(node: FormNode, initial: Any) -> bool:
-    """An empty list or map is still the ``null`` (or missing value) it started as."""
-    return node.nullable and (initial is UNSET or initial is None)
+def _empty(node: ArrayNode | ObjectNode, initial: Any, *, required: bool) -> Any:
+    return empty_collection(
+        node,
+        initial,
+        optional=_starts_left_out(initial, required=required),
+        can_leave_out=can_be_left_out(node, required=required),
+    )
 
 
 def _at(values: Any, index: int) -> Any:
