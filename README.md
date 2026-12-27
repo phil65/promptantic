@@ -131,9 +131,9 @@ root = build_form(target.form_schema())  # the form tree: ObjectNode, StringNode
 result = target.validate(value)  # FormValidationError lists every issue with its path
 ```
 
-For a Python type, `validate(value, picked)` also takes the variants that the user picked in
+For a Python type, `validate(value, picked)` also takes the variants that were picked in
 unions: `{("distance",): (1,)}` makes the value of `distance: Km | Miles` miles, even if it
-fits both.
+fits both. `target.start(instance)` gives an instance as data, and which variants it has.
 
 Nested parts of the tree are built on first access, so recursive schemas work.
 
@@ -173,11 +173,11 @@ JSON Schema) aren't asked; they keep their default.
 ## Upgrading from 1.x
 
 `ModelGenerator().apopulate(Model)` / `.populate(Model)` still work, as a thin wrapper
-around `fill()` (an instance as argument gives the starting values, secrets included; for
-`fill()` itself build them with `promptantic.generator.initial_values(instance)`). The prompt-per-type
-implementation behind it is gone in 2.0, with its options (`style`, `show_progress`, ...,
-accepted and ignored) and custom type handlers: a field's JSON Schema (`format`, `enum`,
-constraints, `x-` keys) is what shapes its input now.
+around `fill()` (an instance as argument gives the starting values, secrets included, like
+`fill(Model, initial=instance)`). The prompt-per-type implementation behind it is gone in 2.0,
+with its options (`style`, `show_progress`, ..., accepted and ignored) and custom type
+handlers: a field's JSON Schema (`format`, `enum`, constraints, `x-` keys) is what shapes its
+input now.
 
 ## Contributing
 

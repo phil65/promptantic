@@ -47,6 +47,7 @@ from promptantic.form import (
     variant_index,
     variant_needs_value,
 )
+from promptantic.form.picked import default_picks, picks_inside, without_first
 
 
 if TYPE_CHECKING:
@@ -124,6 +125,10 @@ class Editor(Widget):
     optional = False
     """Can be left out, and has no starting value (set by the containing editor)."""
 
+    picks: Picked = {}  # noqa: RUF012  # replaced, not changed
+    """The variants in the starting value, as far as they're known (set by the containing
+    editor)."""
+
     def __init__(
         self,
         node: FormNode,
@@ -164,7 +169,10 @@ class Editor(Widget):
         return []
 
     def picked(self) -> Picked:
-        """The variants the user picked in unions, by their path in this editor's value."""
+        """The variants of unions, by their path in this editor's value.
+
+        Those the user picked, and the known ones of the starting value.
+        """
         return {
             (key, *path): indexes
             for key, editor in self._parts()
@@ -230,8 +238,9 @@ class Editor(Widget):
             opened: The user asked for this part: build it in any case.
         """
         given = initial is not UNSET
+        picks = picks_inside(self.picks, path[len(self.path) :])
         if not given:
-            initial = node.meta.default
+            initial, picks = node.meta.default, default_picks(node)
         optional = not required and initial is UNSET
         match node:
             case ObjectNode() if not node.is_map:
@@ -243,13 +252,13 @@ class Editor(Widget):
                 section = False
         if section and not opened and not self._builds_section(node, given=given):
             closed = ClosedEditor(node, path, initial, self._register)
-            closed.required, closed.optional = required, optional
+            closed.required, closed.optional, closed.picks = required, optional, picks
             return closed
         if isinstance(node, TupleNode) and optional:
             editor: Editor = SwitchedEditor(node, path, initial, self._register)
         else:
             editor = make_editor(node, path, initial, self._register)
-        editor.required, editor.optional = required, optional
+        editor.required, editor.optional, editor.picks = required, optional, picks
         return editor
 
     def _builds_section(self, node: FormNode, *, given: bool) -> bool:
@@ -385,6 +394,11 @@ class TextEditor(Editor):
             type=input_type,
         )
         yield self.errors_widget()
+
+    def picked(self) -> Picked:
+        """Those of the starting value, if it's a long list or map that wasn't changed."""
+        unchanged = self.query_one(Input).value == format_text(self.node, self.initial)
+        return self.picks if unchanged else {}
 
     def get_value(self) -> Any | Unset:
         return text_value(
@@ -802,6 +816,13 @@ class ObjectEditor(Editor):
     def _parts(self) -> list[tuple[str | int, Editor]]:
         return list(self._editors.items()) if self._enabled() else []
 
+    def picked(self) -> Picked:
+        """Those of the fields without an editor, too, which keep a starting value."""
+        if not self._enabled():
+            return {}
+        kept = {path: found for path, found in self.picks.items() if path[0] not in self._editors}
+        return {**kept, **super().picked()}
+
     def _handles(self, part: str | int) -> bool:
         return isinstance(part, str) and part in self._editors
 
@@ -858,8 +879,8 @@ class UnionEditor(Editor):
         variants = self.node.variants
         index = self._initial_variant()
         self._shown: int | None = index if isinstance(index, int) else None
-        # the variant of a starting value is a guess, until the user picks one
-        self._is_picked = self.initial is UNSET
+        # the variant of a starting value can be a guess, until the user picks one
+        self._is_picked = self.initial is UNSET or () in self.picks
         yield Select(
             _options([variant.label for variant in variants]),
             value=index,
@@ -873,7 +894,9 @@ class UnionEditor(Editor):
         yield self.errors_widget()
 
     def _initial_variant(self) -> int | Any:
-        """The variant the initial value belongs to (:func:`variant_index`)."""
+        """The variant the initial value belongs to (:func:`variant_index`, if it isn't known)."""
+        if known := self.picks.get(()):
+            return known[0]
         nothing = self.initial is UNSET and (self.optional or self.node.nullable)
         index = None if nothing else variant_index(self.node, self.initial)
         return Select.NULL if index is None else index
@@ -955,6 +978,8 @@ class UnionEditor(Editor):
         elif isinstance(editor, ClosedEditor):
             editor.heading = variant.label
         editor.can_leave_out = self.can_leave_out and not needed
+        if initial is not UNSET:
+            editor.picks = without_first(self.picks)
         return editor
 
 
@@ -1001,7 +1026,7 @@ class ClosedEditor(Editor):
         return [] if self._editor is None else [self._editor]
 
     def picked(self) -> Picked:
-        return {} if self._editor is None else self._editor.picked()
+        return self.picks if self._editor is None else self._editor.picked()
 
     def _handles(self, part: str | int) -> bool:
         return self._editor is not None and self._editor._handles(part)
@@ -1038,6 +1063,7 @@ class SwitchedEditor(ClosedEditor):
     def _build(self) -> Editor:
         node = replace(self.node, nullable=False)
         self._editor = ListEditor(node, self.path, self.initial, self._register)
+        self._editor.picks = self.picks
         return self._editor
 
     def _enabled(self) -> bool:

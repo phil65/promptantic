@@ -46,12 +46,12 @@ from promptantic.form import (
     key_error,
     no_value,
     plain_text,
-    starting_value,
     target_for,
     text_value,
     variant_index,
     variant_needs_value,
 )
+from promptantic.form.picked import default_picks, picks_inside
 
 
 if TYPE_CHECKING:
@@ -94,7 +94,8 @@ async def fill_sequential(
     root = build_form(form_target.form_schema())
     if heading := title or form_target.title:
         say(heading)
-    value: Any = starting_value(initial)
+    value, picks = form_target.start(initial)
+    asker.start_with(picks)
     while True:
         asker.start_round()
         try:
@@ -131,17 +132,36 @@ class _Asker:
         """The variants of unions, in this round."""
         self._explicit: set[Path] = set()
         """Which of them the user picked: the others are guesses from a starting value."""
-        self._before: Picked = {}
-        """The picked ones of the round before."""
+        self._before: dict[Path, tuple[int, ...]] = {}
+        """The picked ones of the round before, and those of the starting values."""
 
     @property
-    def picked(self) -> Picked:
-        """The variants the user picked in this round."""
+    def picked(self) -> dict[Path, tuple[int, ...]]:
+        """The variants picked in this round, and those kept from instances."""
         return {path: self._shown[path] for path in self._explicit}
+
+    def start_with(self, picks: Picked) -> None:
+        """The variants of unions in the starting value."""
+        self._shown, self._explicit = dict(picks), set(picks)
 
     def start_round(self) -> None:
         self.rounds += 1
         self._before, self._shown, self._explicit = self.picked, {}, set()
+
+    def _start_with_default(self, node: FormNode) -> None:
+        """The current value is the node's default: what was picked before doesn't count."""
+        count = len(self._path)
+        self._before = {p: i for p, i in self._before.items() if p[:count] != self._path}
+        outer = self._shown.get(self._path, ())  # this node is a variant itself
+        for path, indexes in default_picks(node).items():
+            self._before[*self._path, *path] = indexes if path else (*outer, *indexes)
+
+    def _keep(self, key: str) -> None:
+        """A part of the current value stays as it is, without a question."""
+        kept = picks_inside(self._before, (*self._path, key))
+        picks = {(*self._path, key, *path): indexes for path, indexes in kept.items()}
+        self._shown |= picks
+        self._explicit |= picks.keys()
 
     @contextmanager
     def _at(self, key: str | int) -> Generator[None]:
@@ -170,6 +190,7 @@ class _Asker:
             raise SchemaError("The form has too many parts that aren't asked for")
         if initial is UNSET:
             initial = node.meta.default
+            self._start_with_default(node)
         match node:
             case StringNode() | NumberNode() | AnyNode():
                 return await self._text(node, label, initial, required=required)
@@ -500,6 +521,7 @@ class _Asker:
             if prop.node.meta.read_only:  # not asked: keep a starting value
                 if prop.name in values:
                     result[prop.name] = values[prop.name]
+                    self._keep(prop.name)
                 continue
             name = f"{'  ' * depth}{prop.label}{' *' if prop.required else ''}"
             with self._at(prop.name):
@@ -515,6 +537,8 @@ class _Asker:
         # keep the extra starting values, if free keys are allowed
         declared = {prop.name for prop in node.properties}
         extra = {k: v for k, v in values.items() if k not in declared and node.value_node(k)}
+        for key in extra:
+            self._keep(key)
         return result | extra
 
     async def _union(

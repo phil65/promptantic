@@ -12,11 +12,11 @@ __lazy_modules__ = frozenset({"jsonschema"})
 from collections.abc import Callable, Iterator, Mapping, Sequence
 import contextlib
 import dataclasses
-from dataclasses import dataclass
+from dataclasses import dataclass, field, replace
 from enum import Enum
 from functools import cache, cached_property, partial
 import json
-from typing import TYPE_CHECKING, Any, ClassVar, cast, overload
+from typing import TYPE_CHECKING, Any, ClassVar, NamedTuple, cast, overload
 import warnings
 
 from jsonschema import Draft7Validator, Draft202012Validator, validators
@@ -48,7 +48,13 @@ from promptantic.form.nodes import (
     TupleNode,
     UnionNode,
 )
-from promptantic.form.picked import replace_picked
+from promptantic.form.picked import (
+    DefaultPicks,
+    Replacement,
+    is_inside,
+    picks_inside,
+    without_first,
+)
 from promptantic.form.values import best_fit, choice_index, format_checker, variant_index
 
 
@@ -93,13 +99,19 @@ class FormTarget[T]:
     python_patterns: bool = False
     """Check patterns with look-around or backreferences while typing. Only :mod:`re` has
     them, which some patterns keep busy without end: not for schemas from elsewhere."""
-    factories: Sequence[Callable[[FormNode], Any]] = ()
+    factories: Sequence[Callable[[FormNode], tuple[Any, Picked]]] = ()
     """Make the default of a node, by the numbers of ``x-default-factory`` in the schema.
 
-    They raise an error if the factory does, or if the form can't show the value.
+    It comes with the variants of unions in it. They raise an error if the factory does, or
+    if the form can't show the value.
     """
+    defaults: Sequence[Callable[[FormNode, Any], Picked]] = ()
+    """Find the variants in a node's default (given as data), by the numbers of
+    ``x-default-object`` in the schema."""
     validate_picked: Callable[[Any, Picked], T] | None = None
     """Like ``validate_value``, for a value with variants that the user picked."""
+    find_picks: Callable[[Any, Any], Picked] | None = None
+    """The variants that the parts of an object belong to (given with its data)."""
 
     @property
     def title(self) -> str | None:
@@ -111,45 +123,78 @@ class FormTarget[T]:
         Call it once per opened form. Only lists, maps and nullable fields get such a default:
         others that are empty are left out, and pydantic calls the factory. So is a field whose
         factory fails, or gives something that the form's value for it wouldn't become again:
-        something without a JSON form, that isn't valid, or that looks like another member of
-        a union.
+        something without a JSON form, or that isn't valid.
+
+        Defaults have the variants of unions in them, too (see
+        :func:`~promptantic.form.picked.default_picks`).
         """
-        return _with_factory_defaults(self.schema, self) if self.factories else self.schema
+        if not self.factories and not self.defaults:
+            return self.schema
+        return _with_defaults(self.schema, self)
+
+    def start(self, initial: Any) -> tuple[Any | Unset, Picked]:
+        """``initial`` as the starting value of a form, and the variants of unions in it.
+
+        They are known for the parts of instances, not for data that is JSON-like already.
+        """
+        value = starting_value(initial)
+        if value is not UNSET and self.find_picks is not None:
+            with contextlib.suppress(Exception):  # the user's code, e.g. of a class
+                return value, self.find_picks(initial, value)
+        return value, {}
 
     def validate(self, value: Any, picked: Picked | None = None) -> T:
         """The validated result (a model instance for Python types).
 
         Args:
             value: The value entered.
-            picked: The variants that the user picked in unions. For Python types, the
-                result has these; without them, the ones that pydantic takes for the value.
+            picked: The variants that were picked in unions. For Python types, the result
+                has these; without them, the ones that pydantic takes for the value. They
+                are ignored at paths without a union, and for JSON Schemas.
 
         Raises:
             FormValidationError: With every issue found, not only the first.
+            ValueError: A union doesn't have the variant with a picked index.
         """
         if picked and self.validate_picked is not None:
             return self.validate_picked(value, picked)
         return self.validate_value(value)
 
 
-def _with_factory_defaults(schema: Any, target: FormTarget[Any]) -> Any:
+def _with_defaults(schema: Any, target: FormTarget[Any]) -> Any:
     if isinstance(schema, list):
-        return [_with_factory_defaults(part, target) for part in schema]
+        return [_with_defaults(part, target) for part in schema]
     if not isinstance(schema, dict):
         return schema
-    result = {key: _with_factory_defaults(part, target) for key, part in schema.items()}
-    number = schema.get("x-default-factory")
-    if isinstance(number, int) and "default" not in schema:
-        node = build_form({**schema, "$defs": target.schema.get("$defs", {})})
-        is_collection = isinstance(node, ArrayNode) or (
-            isinstance(node, ObjectNode) and node.is_map
-        )
-        if (is_collection or node.nullable) and not node.meta.read_only:
-            with contextlib.suppress(Exception):  # the user's code, or not for a form
-                result["default"] = target.factories[number](node)
-                # it's a value, also if it's empty: without it, the factory is called again
-                result["x-filled-in"] = "factory"
+    result = {key: _with_defaults(part, target) for key, part in schema.items()}
+
+    def node() -> FormNode:
+        return build_form({**schema, "$defs": target.schema.get("$defs", {})})
+
+    if "default" in schema:
+        picks: Picked = {}
+        if isinstance(number := schema.get("x-default-object"), int):
+            with contextlib.suppress(Exception):  # the user's code, e.g. of a class
+                picks = target.defaults[number](node(), schema["default"])
+    elif isinstance(number := schema.get("x-default-factory"), int):
+        if not _shows_factory_default(made_for := node()):
+            return result
+        try:
+            result["default"], picks = target.factories[number](made_for)
+        except Exception:  # noqa: BLE001  # the user's code, or not for a form
+            return result
+        # it's a value, also if it's empty: without it, the factory is called again
+        result["x-filled-in"] = "factory"
+    else:
+        return result
+    if picks:
+        result["x-default-picks"] = DefaultPicks(picks)
     return result
+
+
+def _shows_factory_default(node: FormNode) -> bool:
+    is_collection = isinstance(node, ArrayNode) or (isinstance(node, ObjectNode) and node.is_map)
+    return (is_collection or node.nullable) and not node.meta.read_only
 
 
 @overload
@@ -350,24 +395,15 @@ def _form_input(value: Any, dumped: Any, parents: tuple[Any, ...]) -> Any:  # no
         case RootModel(), _:
             return _form_input(getattr(value, "root", dumped), dumped, (*parents, value))
         case BaseModel(), _:
-            infos = type(value).model_fields
-            by_alias = value.model_config.get("validate_by_alias", True)
-            keys = {
-                name: _input_name(name, info) if by_alias else name for name, info in infos.items()
-            }
-            keys |= {name: name for name in value.model_extra or {}}
-            return _fields_input(value, keys, _dumped_fields(infos, dumped), parents)
+            by_name = _dumped_fields(type(value).model_fields, dumped)
+            return _fields_input(value, _input_keys(value, dumped), by_name, parents)
         case _ if dataclasses.is_dataclass(value) and not isinstance(value, type):
             infos = getattr(value, "__pydantic_fields__", {})
+            by_name = _dumped_fields(infos, dumped)
             names = [field.name for field in dataclasses.fields(value)]
             if not infos and isinstance(dumped, dict) and len(names) == len(dumped):
-                keys = dict(zip(names, dumped, strict=True))  # aliases in Annotated[...]
                 by_name = dict(zip(names, dumped.values(), strict=True))
-            else:
-                keys = {name: _input_name(name, infos.get(name)) for name in names}
-                by_name = _dumped_fields(infos, dumped)
-            keys = {f.name: keys[f.name] for f in dataclasses.fields(value) if f.init}
-            return _fields_input(value, keys, by_name, parents)
+            return _fields_input(value, _input_keys(value, dumped), by_name, parents)
         case dict(), dict() if len(value) == len(dumped):
             items = zip(value.values(), dumped.items(), strict=True)
             return {key: _form_input(v, d, parents) for v, (key, d) in items}
@@ -377,6 +413,22 @@ def _form_input(value: Any, dumped: Any, parents: tuple[Any, ...]) -> Any:  # no
             return [_form_input(v, v, parents) for v in value]
         case _:  # any other type, or one with an own serializer
             return dumped if dumped is value else _form_input(dumped, dumped, parents)
+
+
+def _input_keys(value: Any, dumped: Any) -> dict[str, str]:
+    """The properties of a model or dataclass in the JSON Schema, by the names of the fields."""
+    if isinstance(value, BaseModel):
+        infos = type(value).model_fields
+        by_alias = value.model_config.get("validate_by_alias", True)
+        keys = {name: _input_name(name, info) if by_alias else name for name, info in infos.items()}
+        return keys | {name: name for name in value.model_extra or {}}
+    infos = getattr(value, "__pydantic_fields__", {})
+    names = [field.name for field in dataclasses.fields(value)]
+    if not infos and isinstance(dumped, dict) and len(names) == len(dumped):
+        keys = dict(zip(names, dumped, strict=True))  # aliases in Annotated[...]
+    else:
+        keys = {name: _input_name(name, infos.get(name)) for name in names}
+    return {field.name: keys[field.name] for field in dataclasses.fields(value) if field.init}
 
 
 def _is_one_of(value: Any, objects: tuple[Any, ...]) -> bool:
@@ -521,16 +573,14 @@ def _unless_skipped[T: Mapping[str, Any]](
         return {}
 
 
+@dataclass
 class TypePart:
     """A part of a Python type, to validate a part of the value alone."""
 
-    def __init__(
-        self, schema: core_schema.CoreSchema, config: core_schema.CoreConfig | None
-    ) -> None:
-        self.schema = schema
-        self.config = config
-        """Of the class it belongs to (e.g. ``strict``)."""
-        self.definitions: list[core_schema.CoreSchema] = []
+    schema: core_schema.CoreSchema
+    config: core_schema.CoreConfig | None
+    """Of the class it belongs to (e.g. ``strict``)."""
+    definitions: list[core_schema.CoreSchema] = field(default_factory=list)
 
     @cached_property
     def validator(self) -> SchemaValidator:
@@ -555,6 +605,10 @@ class _UnmaskedDefaults(GenerateJsonSchema):
       with a ``Decimal`` or a date, ``Literal[Kind.X]``. They are collected in ``members``.
     * Numbers the members of unions (``x-variant``), collected in ``variants``: which one
       the user picked decides about the result (:mod:`promptantic.form.picked`).
+    * Numbers the objects of defaults (``x-default-object``), collected in ``defaults``: they
+      say which members of unions the parts of the default are.
+    * Numbers the types that are only read from JSON (``x-json-part``): Python code has to
+      give an instance. They are collected in ``json_parts``.
     * Says that the keys of a ``dict`` have to match their pattern.
     * Accepts fields without a JSON Schema (a callback) if they aren't asked for.
     """
@@ -562,6 +616,8 @@ class _UnmaskedDefaults(GenerateJsonSchema):
     members: ClassVar[list[Any]]  # one list per target: set by a subclass
     factories: ClassVar[list[TypePart]]
     variants: ClassVar[list[TypePart]]
+    defaults: ClassVar[list[Any]]
+    json_parts: ClassVar[list[TypePart]]
     _config_of_class: core_schema.CoreConfig | None = None
 
     def generate_inner(self, schema: Any) -> JsonSchemaValue:
@@ -623,6 +679,9 @@ class _UnmaskedDefaults(GenerateJsonSchema):
         factory = schema.get("default_factory")
         if factory is not None and not schema.get("default_factory_takes_data"):
             json_schema["x-default-factory"] = self._part(schema, self.factories)
+        default = schema.get("default")
+        if "default" in json_schema and ("anyOf" in json_schema or not _is_scalar(default)):
+            json_schema["x-default-object"] = _number(default, self.defaults)
         return json_schema
 
     def decimal_schema(self, schema: core_schema.DecimalSchema) -> JsonSchemaValue:
@@ -663,7 +722,15 @@ class _UnmaskedDefaults(GenerateJsonSchema):
         """``pydantic.Secret[...]`` as ``writeOnly``, which pydantic does for ``SecretStr`` only."""
         result = super().json_or_python_schema(schema)
         serializer = getattr(schema.get("serialization", {}).get("function"), "__name__", "")
-        return {**result, "writeOnly": True} if serializer == "_serialize_secret" else result
+        if serializer == "_serialize_secret":
+            return {**result, "writeOnly": True}
+        if schema["python_schema"]["type"] == "is-instance":
+            return {**result, "x-json-part": self._part(schema, self.json_parts)}
+        return result
+
+
+def _is_scalar(value: Any) -> bool:
+    return value is None or type(value) in (bool, int, float, str)
 
 
 def _number(item: Any, items: list[Any]) -> int:
@@ -682,10 +749,12 @@ def _form_schema(adapter: TypeAdapter[Any]) -> tuple[JsonSchemaValue, type[_Unma
         members: ClassVar[list[Any]] = []
         factories: ClassVar[list[TypePart]] = []
         variants: ClassVar[list[TypePart]] = []
+        defaults: ClassVar[list[Any]] = []
+        json_parts: ClassVar[list[TypePart]] = []
 
     schema = adapter.json_schema(schema_generator=Generator)
     core = adapter.core_schema
-    for part in (*Generator.factories, *Generator.variants):
+    for part in (*Generator.factories, *Generator.variants, *Generator.json_parts):
         part.definitions = core["definitions"] if core["type"] == "definitions" else []
     return schema, Generator
 
@@ -766,6 +835,113 @@ def _validated(
     raise problem
 
 
+class _Replaced(NamedTuple):
+    """A value with instances for the variants that are picked."""
+
+    both: tuple[Any, Any]
+    """See :meth:`Replacement.replaced`."""
+    problems: dict[Path, list[Issue]]
+    """Where a part isn't valid for its variant."""
+    failed: dict[Path, Exception]
+    """Where the user's code couldn't validate a part alone."""
+    used: set[Path]
+    """Where there is a union with a pick."""
+
+
+def _read(
+    validator: TypeAdapter[Any] | SchemaValidator,
+    node: FormNode,
+    value: Any,
+    replaced: tuple[Any, Any],
+    members: list[Any],
+    picked: Picked,
+) -> Any:
+    """Like :func:`_validated`, for a value with instances for the variants that are picked.
+
+    The other parts are read as they are without them: as Python objects or, if that's an
+    error, as JSON. JSON can't have the instances, so its texts are taken for strict types
+    here, too, and the unions in it get what JSON is read as (the second of ``replaced``).
+
+    Raises:
+        ValidationError: The value isn't valid.
+    """
+    if not picked:
+        return _validated(validator, value, members, lambda: node)
+    read_as_json, json_problem = _is_read_as_json(validator, value)
+    attempts = [lambda: _read_leniently(validator, node, replaced[1], members)]
+    if not read_as_json:
+        if members:
+            with_members = partial(_with_members, node, _copied(replaced[0]), members)
+            attempts.insert(0, lambda: validator.validate_python(with_members()))
+        attempts.insert(0, lambda: validator.validate_python(_copied(replaced[0])))
+    problems: list[ValidationError] = []
+    for attempt in attempts:
+        try:
+            result = attempt()
+            break
+        except ValidationError as exc:
+            problems.append(exc)
+    else:
+        raise min(problems, key=ValidationError.error_count)
+    if json_problem is not None and len(problems) == len(attempts) - 1:
+        for error in json_problem.errors():  # strict types refuse more than that
+            at = error["loc"]
+            is_picked = any(is_inside(at, [path]) or is_inside(path, [at]) for path in picked)
+            if error["type"].endswith("_type") and not is_picked:
+                raise json_problem
+    return result
+
+
+def _is_read_as_json(
+    validator: TypeAdapter[Any] | SchemaValidator, value: Any
+) -> tuple[bool, ValidationError | None]:
+    """Whether a form's value is only valid as JSON; else the problem with that, if any."""
+    try:
+        validator.validate_python(_copied(value))
+    except ValidationError:
+        try:
+            validator.validate_json(json.dumps(value))
+        except ValidationError as exc:
+            return False, exc
+        except Exception:  # noqa: BLE001  # the starting values had other objects
+            return False, None
+        return True, None
+    except Exception:  # noqa: BLE001  # the user's code: it can still be fine with instances
+        return False, None
+    return False, None
+
+
+def _read_leniently(
+    validator: TypeAdapter[Any] | SchemaValidator, node: FormNode, value: Any, members: list[Any]
+) -> Any:
+    """The instance for a value that has instances: strict types take texts from it.
+
+    Raises:
+        ValidationError: The value isn't valid.
+    """
+    try:
+        return validator.validate_python(_copied(value), strict=False)
+    except ValidationError:
+        if not members:
+            raise
+        return validator.validate_python(_with_members(node, _copied(value), members), strict=False)
+
+
+def _below(picked: Picked, path: Path) -> Picked:
+    """The picks inside the variant at ``path``, by their paths in it."""
+    return without_first(picks_inside(picked, path))
+
+
+def _class_of(part: TypePart) -> Any:
+    """The model or dataclass that a part of a type is."""
+    schema: Any = part.schema
+    refs = {definition.get("ref"): definition for definition in part.definitions}
+    while schema is not None and "cls" not in schema:
+        ref = schema.get("schema_ref")
+        schema = schema.get("schema") if ref is None else refs.get(ref)
+    return None if schema is None else schema["cls"]
+
+
 def _same(a: Any, b: Any) -> bool:
     """Whether two objects are of the same types and equal, down to their parts."""
     if type(a) is not type(b):
@@ -780,6 +956,88 @@ def _same(a: Any, b: Any) -> bool:
         case _ if dataclasses.is_dataclass(a):
             return _same(vars(a), vars(b)) if hasattr(a, "__dict__") else bool(a == b)
     return bool(a == b)
+
+
+type _Picker = Callable[[UnionNode, Any], int | None]
+"""The variant that an object belongs to (``None``: it isn't known)."""
+
+
+def _find_picks(
+    node: FormNode, value: Any, data: Any, pick: _Picker, *, typed: bool
+) -> dict[Path, tuple[int, ...]]:
+    """The variants of unions that the parts of ``value`` belong to.
+
+    Args:
+        node: The node of the value.
+        value: The value, with instances.
+        data: What the form shows for it.
+        pick: Finds the variant for a part.
+        typed: The value is part of an instance. Otherwise it can be data for a form, in which
+            only the parts with other objects in them can tell.
+    """
+    parts: list[tuple[str | int, FormNode, Any, Any]] = []
+    match node, data:
+        case UnionNode(), _:
+            if data is None and node.nullable:
+                return {}
+            found = pick(node, value) if typed or not _is_data(value) else None
+            if found is None and isinstance(value, RootModel):  # of a union
+                return _find_picks(node, value.root, data, pick, typed=True)
+            index = variant_index(node, data) if found is None else found
+            if index is None:
+                return {}
+            inside = _find_picks(node.variants[index].node, value, data, pick, typed=typed)
+            deeper = inside.pop((), ())
+            return inside if found is None else {(): (found, *deeper), **inside}
+        case ArrayNode() | TupleNode(), [*_] if _is_sequence(value) and len(value) == len(data):
+            nodes = (
+                [node.items] * len(data)
+                if isinstance(node, ArrayNode)
+                else [*node.positions, *[node.rest] * len(data)]
+            )
+            parts = [
+                (i, part, v, d)
+                for i, (part, v, d) in enumerate(zip(nodes, value, data, strict=False))
+                if part is not None
+            ]
+        case ObjectNode(), dict():
+            typed = typed or not isinstance(value, Mapping)
+            declared = {prop.name: prop.node for prop in node.properties}
+            for key, item in _fields_of(value, data).items():
+                if key in data and (part := declared.get(key) or node.value_node(key)):
+                    parts.append((key, part, item, data[key]))
+    if isinstance(value, RootModel):
+        return _find_picks(node, value.root, data, pick, typed=True)
+    return {
+        (key, *path): indexes
+        for key, part, item, shown in parts
+        for path, indexes in _find_picks(part, item, shown, pick, typed=typed).items()
+    }
+
+
+def _fields_of(value: Any, data: dict[str, Any]) -> dict[str, Any]:
+    """The parts of an object by the keys they have in its data."""
+    if isinstance(value, BaseModel) or dataclasses.is_dataclass(value):
+        has_infos = hasattr(value, "__pydantic_fields__")
+        keys = _input_keys(value, None if has_infos else _dump(value))
+        return {key: getattr(value, name) for name, key in keys.items() if hasattr(value, name)}
+    if isinstance(value, Mapping) and len(value) == len(data):
+        return dict(zip(data, value.values(), strict=True))
+    return {}
+
+
+def _is_sequence(value: Any) -> bool:
+    """Whether the items are in the same order in the data (not for a set)."""
+    return isinstance(value, Sequence) and not isinstance(value, str | bytes)
+
+
+def _is_data(value: Any) -> bool:
+    match value:
+        case dict():
+            return all(_is_data(part) for part in value.values())
+        case list():
+            return all(_is_data(part) for part in value)
+    return _is_scalar(value)
 
 
 def _type_target(target: type[Any]) -> FormTarget[Any]:
@@ -799,55 +1057,144 @@ def _type_target(target: type[Any]) -> FormTarget[Any]:
         except ValidationError as exc:
             raise FormValidationError(issues_of(exc)) from exc
 
-    def validate_picked(value: Any, picked: Picked) -> Any:
-        problems: dict[Path, list[Issue]] = {}
+    @cache
+    def union_of(numbers: tuple[int, ...]) -> SchemaValidator:
+        """A union that gives the index of the member, too."""
+        parts = [generator.variants[number] for number in numbers]
 
-        def instance(variant: FormNode, part: Any, path: Path) -> Any:
+        def member(part: TypePart, index: int) -> core_schema.CoreSchema:
+            def with_index(result: Any) -> tuple[int, Any]:
+                return index, result
+
+            return core_schema.no_info_after_validator_function(with_index, part.schema)
+
+        union = core_schema.union_schema([member(part, i) for i, part in enumerate(parts)])
+        return replace(parts[0], schema=union).validator
+
+    def union_member(node: UnionNode, read: Callable[[SchemaValidator], Any]) -> Any:
+        numbers = [variant.node.meta.extensions.get("variant") for variant in node.variants]
+        if any(number is None for number in numbers):  # e.g. a discriminator decides
+            return None
+        try:
+            return read(union_of(tuple(numbers)))
+        except Exception:  # noqa: BLE001  # no member for it, or the user's code
+            return None
+
+    def read_json(node: FormNode, value: Any) -> Any:
+        if (number := node.meta.extensions.get("json-part")) is not None:
+            try:
+                return generator.json_parts[number].validator.validate_json(json.dumps(value))
+            except Exception:  # noqa: BLE001  # not valid, or the user's code
+                return UNSET
+        if not isinstance(node, UnionNode):
+            return UNSET
+        found = union_member(node, lambda union: union.validate_json(json.dumps(value)))
+        return UNSET if found is None else found[1]
+
+    def pick(node: UnionNode, value: Any) -> int | None:
+        for i, variant in enumerate(node.variants):  # rather than a class it inherits from
+            number = variant.node.meta.extensions.get("variant")
+            if number is not None and _class_of(generator.variants[number]) is type(value):
+                return i
+        found = union_member(node, lambda union: union.validate_python(value))
+        return None if found is None else found[0]
+
+    def with_instances(node: FormNode, value: Any, picked: Picked) -> _Replaced:
+        problems: dict[Path, list[Issue]] = {}
+        failed: dict[Path, Exception] = {}
+        used: set[Path] = set()
+
+        def instance(
+            variant: FormNode, part: Any, replaced: tuple[Any, Any] | None, path: Path
+        ) -> Any:
             number = variant.meta.extensions.get("variant")
             if number is None:
-                return part
+                return replaced[0] if replaced else part
+            validator = generator.variants[number].validator
+            used.add(path)
             try:
-                validator = generator.variants[number].validator
-                return _validated(validator, part, members, lambda: variant)
+                if replaced is None:
+                    return _validated(validator, part, members, lambda: variant)
+                return _read(validator, variant, part, replaced, members, _below(picked, path))
             except ValidationError as exc:
-                problems[path] = issues_of(exc, path)
-            except Exception:  # noqa: BLE001  # a validator that needs the whole value
-                pass
-            return part
+                found = issues_of(exc, path)
+                # those of the variants inside are known: a union has one for every member
+                problems[path] = problems.get(path, []) + [
+                    issue for issue in found if not is_inside(issue.path, problems)
+                ]
+            except Exception as exc:  # noqa: BLE001  # the user's code, e.g. for the whole value
+                failed[path] = exc
+            return replaced[0] if replaced else part
 
-        with_instances = replace_picked(build_form(schema), value, picked, instance)
-        if not problems:
-            with contextlib.suppress(Exception):
-                return _validated(adapter, with_instances, members, lambda: build_form(schema))
-            plain = validate(value)  # any other error is one of the plain value, too
-            # strict types take dates as text from JSON only, which has no instances
-            with contextlib.suppress(Exception):
-                return adapter.validate_python(with_instances, strict=False)
-            return plain  # a validator needs the plain value: pydantic picks the members
-        issues = [issue for part in problems.values() for issue in part]
+        both = Replacement(picked, instance, read_json).replaced(node, value)
+        return _Replaced(both, problems, failed, used)
+
+    def validate_picked(value: Any, picked: Picked) -> Any:
+        form = build_form(schema)
+        both, problems, failed, used = with_instances(form, value, picked)
+        issues = [issue for found in problems.values() for issue in found]
         try:
-            validate(value)
-        except FormValidationError as exc:  # and those of the other fields
-            inside = [(path, len(path)) for path in problems]
-            issues += [i for i in exc.issues if all(i.path[:n] != path for path, n in inside)]
-        raise FormValidationError(issues)
+            result = _read(adapter, form, value, both, members, picked)
+        except ValidationError as exc:  # those of the other fields, too
+            others = [i for i in issues_of(exc) if not is_inside(i.path, problems)]
+            raise FormValidationError(issues + others) from exc
+        except Exception as exc:
+            if issues:
+                raise FormValidationError(issues) from exc
+            # A validator can't handle an instance (e.g. it looks into a dict before): pydantic
+            # has to pick the members. That's only fine if they are the same ones
+            result = validate(value)
+            failed = dict.fromkeys(used, exc)
+        if issues:
+            raise FormValidationError(issues)
+        if failed:
+            found = _find_picks(form, result, value, pick, typed=True)
+            for path, exc in failed.items():
+                if found.get(path) != picked[path]:
+                    msg = f"A validator can't handle the picked kind ({type(exc).__name__}: {exc})"
+                    issues.append(Issue(path, msg))
+            if issues:
+                raise FormValidationError(issues)
+        return result
 
-    def default(part: TypePart, node: FormNode) -> Any:
+    def picks_of(node: FormNode, value: Any, data: Any, *, typed: bool) -> tuple[Picked, _Replaced]:
+        """The variants in an object, as far as they can be made from its data again."""
+        picked: Picked = _find_picks(node, value, data, pick, typed=typed)
+        replaced = with_instances(node, data, picked)
+        if replaced.problems or replaced.failed:
+            wrong = [*replaced.problems, *replaced.failed]
+            picked = {path: found for path, found in picked.items() if not is_inside(path, wrong)}
+            replaced = with_instances(node, data, picked)
+        return picked, replaced
+
+    def default(part: TypePart, node: FormNode) -> tuple[Any, Picked]:
         value = cast("Any", part.schema)["default_factory"]()
         shown = jsonable(unmask_secrets(value))
-        results = [_validated(part.validator, shown, members, lambda: node)]
+        json.dumps(shown)
+        picked, replaced = picks_of(node, value, shown, typed=True)
+        results = [_read(part.validator, node, shown, replaced.both, members, picked)]
         with contextlib.suppress(ValidationError):  # another field can make it be read as JSON
-            results.append(part.validator.validate_json(json.dumps(shown)))
+            results.append(_read_leniently(part.validator, node, replaced.both[1], members))
         if not all(_same(result, value) for result in results):
             raise ValueError("The form can't tell what it is")
-        return shown
+        return shown, picked
 
     schema, generator = _form_schema(adapter)
     members = generator.members
+    has_unions = bool(generator.variants)
     return FormTarget(
         schema=schema,
         validate_value=validate,
         python_patterns=True,
         factories=[partial(default, part) for part in generator.factories],
-        validate_picked=validate_picked if generator.variants else None,
+        defaults=[
+            lambda node, data, value=value: picks_of(node, value, data, typed=True)[0]
+            for value in (generator.defaults if has_unions else ())
+        ],
+        validate_picked=validate_picked if has_unions else None,
+        find_picks=(
+            (lambda value, data: picks_of(build_form(schema), value, data, typed=False)[0])
+            if has_unions
+            else None
+        ),
     )

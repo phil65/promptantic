@@ -37,7 +37,7 @@ class ModelGenerator:
     async def apopulate[M: BaseModel](self, model: type[M] | M) -> M:
         """An instance of ``model``; given an instance, its values are the starting values."""
         if isinstance(model, BaseModel):
-            return await fill(type(model), initial=initial_values(model))
+            return await fill(type(model), initial=model)
         return await fill(model)
 
     @overload

@@ -1,7 +1,9 @@
 """The variant picked in a union decides about the result, not only the entered value."""
 
 import asyncio
+from dataclasses import dataclass
 import datetime as dt
+import itertools
 from pathlib import Path
 from typing import Annotated, Any, Literal
 from uuid import UUID
@@ -9,10 +11,20 @@ from uuid import UUID
 from prompt_toolkit import PromptSession
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import (
+    AfterValidator,
+    BaseModel,
+    ConfigDict,
+    Field,
+    RootModel,
+    field_validator,
+    model_validator,
+)
+from pydantic_core import core_schema
 import pytest
 
 from promptantic.form import FormValidationError, UnionNode, build_form, target_for
+from promptantic.form.picked import default_picks
 from promptantic.sequential import fill_sequential
 
 
@@ -22,6 +34,19 @@ class Km(BaseModel):
 
 class Miles(BaseModel):
     value: Annotated[float, Field(le=100)]
+
+
+class Derived(Miles):
+    pass
+
+
+class Card(BaseModel):
+    value: float
+    bank: str
+
+
+class Cash(BaseModel):
+    value: float
 
 
 type When = dt.date | str
@@ -169,25 +194,346 @@ def test_the_config_of_the_class_counts() -> None:
         target.validate({"code": "xa"}, {("code",): (0,)})
 
 
+class Raw(BaseModel):
+    distance: Km | Miles
+    pay: Card | Cash
+
+    @model_validator(mode="before")
+    @classmethod
+    def look_inside(cls, data: Any) -> Any:
+        for name in ("distance", "pay"):
+            assert data[name]["value"] > 0  # a TypeError for an instance
+        return data
+
+
 def test_validators_that_need_the_plain_value() -> None:
-    class Raw(Trip):
-        @model_validator(mode="before")
-        @classmethod
-        def look_inside(cls, data: Any) -> Any:
-            assert data["distance"]["value"] > 0  # a TypeError for an instance
-            return data
-
-        @field_validator("start")
-        @classmethod
-        def same(cls, value: Any) -> Any:
-            return value
-
-    result = target_for(Raw).validate(
-        {"distance": {"value": 5}, "start": None}, {("distance",): (1,)}
-    )
-    assert result.distance == Km(value=5)  # pydantic's own pick
+    target = target_for(Raw)
+    value = {"distance": {"value": 5}, "pay": {"value": 1, "bank": "b"}}
+    expected = Raw.model_validate(value)
+    assert expected.distance == Km(value=5)
+    # pydantic picks the same ones
+    assert target.validate(value, {("distance",): (0,), ("pay",): (0,)}) == expected
+    with pytest.raises(FormValidationError, match="can't handle the picked kind") as caught:
+        target.validate(value, {("distance",): (1,), ("pay",): (0,)})
+    assert [issue.path for issue in caught.value.issues] == [("distance",)]
 
 
 def test_picks_mean_nothing_for_a_json_schema() -> None:
     schema = {"anyOf": [{"type": "integer"}, {"type": "number"}]}
     assert target_for(schema).validate(5, {(): (1,)}) == 5  # noqa: PLR2004
+
+
+def no_miles(value: Any) -> Any:
+    if isinstance(value, Miles):
+        raise ValueError("not in miles")  # noqa: TRY004
+    return value
+
+
+class FieldRejects(BaseModel):
+    x: Km | Miles
+    day: dt.date
+
+    _check = field_validator("x")(no_miles)
+
+
+class UnionRejects(BaseModel):
+    x: Annotated[Km | Miles, AfterValidator(no_miles)]
+    day: dt.date
+
+
+class ModelRejects(BaseModel):
+    x: Km | Miles
+    day: dt.date
+
+    @model_validator(mode="after")
+    def _check(self) -> ModelRejects:
+        no_miles(self.x)
+        return self
+
+
+class StrictRejects(FieldRejects):
+    model_config = ConfigDict(strict=True)
+
+
+class Crashes(BaseModel):
+    x: Km | Miles
+    day: dt.date
+
+    @field_validator("x")
+    @classmethod
+    def _check(cls, value: Any) -> Any:
+        return value if isinstance(value, Km) else value.unknown  # an AttributeError
+
+
+@pytest.mark.parametrize("inside", ["", "list", "union"])
+@pytest.mark.parametrize(
+    "model", [FieldRejects, UnionRejects, ModelRejects, StrictRejects, Crashes]
+)
+def test_a_validator_that_rejects_the_picked_variant(model: Any, inside: str) -> None:
+    """The user gets its error, not a result with another variant."""
+    value: Any = {"x": {"value": 5}, "day": "2026-01-01"}
+    kind, path = model, ("x",)
+    picked: dict[Any, tuple[int, ...]] = {}
+    if inside == "list":
+        kind, value, path = list[model], [value], (0, "x")
+    elif inside == "union":
+        kind, picked = model | str, {(): (0,)}
+    target = target_for(kind)
+    result = target.validate(value, {**picked, path: (0,)})
+    assert result == target.validate(value)
+    with pytest.raises(FormValidationError, match=r"not in miles|unknown") as caught:
+        target.validate(value, {**picked, path: (1,)})
+    [issue] = caught.value.issues
+    assert issue.path in (path, path[:-1])
+
+
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize("dates", [False, True])
+def test_a_pick_does_not_change_the_other_parts(strict: bool, dates: bool) -> None:
+    """They are read as without the pick, also if pydantic reads the whole value as JSON."""
+
+    class Item(BaseModel):
+        model_config = ConfigDict(strict=strict)
+        x: Km | Miles
+        text: str | dt.date
+        date: dt.date | str
+        number: int | float
+        items: list[Km | Miles | dt.date | str]
+        pair: tuple[dt.date | str, int]
+
+    class WithDate(Item):
+        day: dt.date
+        time: dt.time
+
+    text = "2026-01-01"
+    items = [{"value": 2}, text, "a"]
+    value = {"x": {"value": 1}, "text": text, "date": text, "number": 5, "items": items}
+    value |= {"pair": [text, 1]} | ({"day": text, "time": "10:00"} if dates else {})
+    target = target_for(WithDate if dates else Item)
+    plain = dict(target.validate(value))
+    picks: dict[Any, tuple[Any, Any]] = {
+        ("x",): (1, Miles(value=1)),
+        ("text",): (0, text),
+        ("date",): (1, text),
+        ("number",): (1, 5.0),
+        ("items", 0): (1, Miles(value=2)),
+        ("items", 1): (3, text),
+        ("pair", 0): (1, text),
+    }
+    for count in (1, 2):
+        for paths in itertools.combinations(picks, count):
+            expected = {**plain, "items": list(plain["items"]), "pair": list(plain["pair"])}
+            for path in paths:
+                part: Any = expected
+                for key in path[:-1]:
+                    part = part[key]
+                part[path[-1]] = picks[path][1]
+            expected["pair"] = tuple(expected["pair"])
+            result = target.validate(value, {path: (picks[path][0],) for path in paths})
+            assert repr(dict(result)) == repr(expected), paths
+
+
+@dataclass
+class Code:
+    """Python code has to give an instance of it, only JSON can have the text."""
+
+    text: str
+
+    @classmethod
+    def __get_pydantic_core_schema__(cls, _source: Any, _handler: Any) -> Any:
+        from_text = core_schema.no_info_after_validator_function(cls, core_schema.str_schema())
+        python = core_schema.is_instance_schema(cls)
+        return core_schema.json_or_python_schema(json_schema=from_text, python_schema=python)
+
+
+def test_a_pick_next_to_a_type_that_is_only_read_from_json() -> None:
+    class Item(BaseModel):
+        x: Km | Miles
+        codes: list[Code]
+        others: dict[str, Km | Code]
+
+    value = {"x": {"value": 1}, "codes": ["a"], "others": {"b": "b"}}
+    result = target_for(Item).validate(value, {("x",): (1,)})
+    assert result == Item(x=Miles(value=1), codes=[Code("a")], others={"b": Code("b")})
+
+
+def test_strict_types_stay_strict() -> None:
+    class Item(BaseModel):
+        model_config = ConfigDict(strict=True)
+        x: Km | Miles
+        day: dt.date
+        count: Annotated[int, Field(ge=0)]
+
+    value = {"x": {"value": 1}, "day": "2026-01-01", "count": "5"}
+    for picked in ({}, {("x",): (1,)}):
+        with pytest.raises(FormValidationError) as caught:
+            target_for(Item).validate(value, picked)
+        assert [issue.path for issue in caught.value.issues] == [("count",)]
+
+
+@pytest.mark.parametrize("index", [2, -1, True, "1", None, 0.0])
+def test_a_variant_that_is_not_there(index: Any) -> None:
+    value = {"distance": {"value": 5}, "start": None}
+    target = target_for(Trip)
+    with pytest.raises(ValueError, match="no variant") as caught:
+        target.validate(value, {("distance",): (index,)})
+    assert not isinstance(caught.value, FormValidationError)
+    with pytest.raises(ValueError, match="isn't a union"):
+        target.validate(value, {("distance",): (0, 0)})
+    # nothing to pick there
+    picked = {("start",): (0,), ("other",): (index,), ("distance", "value"): (index,)}
+    assert target.validate(value, picked) == Trip.model_validate(value)
+
+
+def test_only_the_issues_of_the_picked_inner_variant() -> None:
+    class Low(BaseModel):
+        value: Annotated[float, Field(le=10)]
+
+    class High(BaseModel):
+        value: Annotated[float, Field(le=20)]
+
+    type Inner = Low | High
+
+    class Outer(BaseModel):
+        x: Inner | str
+
+    for index, name in enumerate(("10", "20")):
+        with pytest.raises(FormValidationError, match=name) as caught:
+            target_for(Outer).validate({"x": {"value": 50}}, {("x",): (0, index)})
+        assert [issue.path for issue in caught.value.issues] == [("x", "value")]
+
+
+class Two(BaseModel):
+    x: str | int = "hello"
+    y: Km | Miles = Miles(value=5)
+    other: int
+
+    @model_validator(mode="after")
+    def _check(self) -> Two:
+        if self.other <= 0:
+            raise ValueError("too low")
+        return self
+
+
+async def test_a_pick_without_a_value_is_forgotten() -> None:
+    # pick the integer, but enter none, so the default stays; other: 0 is an error
+    first = "2\n\n" + "\n\n" + "0\n"
+    result, lines = await sequential(Two, first + "\n\n" + "\n\n" + "5\n")
+    assert "Please fix:" in lines
+    assert result == Two(other=5)
+
+
+type Kinds = dict[str, tuple[Any, list[Any]]]
+UNIONS: Kinds = {  # the type, and a value of each member
+    "classes": (Km | Miles, [Km(value=5), Miles(value=5)]),
+    "dates": (dt.date | str, [dt.date(2026, 1, 1), "2026-01-01"]),
+    "numbers": (int | float, [5, 5.0]),
+    "paths": (str | Path, ["x", Path("x")]),
+    "lists": (list[Km] | list[Miles], [[Km(value=5)], [Miles(value=5)]]),
+    "maps": (
+        dict[str, str] | dict[str, dt.date],
+        [{"a": "2026-01-01"}, {"a": dt.date(2026, 1, 1)}],
+    ),
+    "nested": ((Km | Miles) | str, [Miles(value=5), "a"]),
+    "named": (Km | When, [dt.date(2026, 1, 1), "2026-01-01"]),
+    "derived": (Miles | Derived, [Miles(value=5), Derived(value=5)]),
+}
+
+
+@pytest.mark.parametrize(
+    ("form", "strict"), [("sequential", False), ("sequential", True), ("textual", True)]
+)
+@pytest.mark.parametrize("name", UNIONS)
+async def test_an_unchanged_form_keeps_the_members(name: str, form: str, strict: bool) -> None:
+    """For defaults, what factories give, and starting instances: wherever the union is."""
+    kind, values = UNIONS[name]
+    orders = list(itertools.permutations(values, 2))
+    for value, other in orders if form == "sequential" else orders[-1:]:  # that one is slow
+
+        class Inner(BaseModel):
+            model_config = ConfigDict(strict=strict)
+            deep: kind = value
+
+        class Item(BaseModel):
+            model_config = ConfigDict(strict=strict)
+            day: dt.date = dt.date(2026, 1, 1)
+            plain: kind = value
+            nullable: kind | None = value
+            made: kind | None = Field(default_factory=lambda value=value: value)
+            many: list[kind] = [value, other, value]
+            made_list: list[kind] = Field(default_factory=lambda value=value: [value])
+            by_key: dict[str, kind] = {"a": other, "b": value}
+            pair: tuple[kind, kind] = (value, other)
+            inner: Inner = Inner()
+            hidden: kind = Field(value, json_schema_extra={"readOnly": True})
+
+        change = {"plain": other, "nullable": None, "made": other, "many": [other, value]}
+        change |= {"by_key": {"c": value}, "pair": (other, value), "hidden": other}
+        for initial in (None, Item(**change, inner=Inner(deep=other))):
+            expected = Item() if initial is None else initial
+            assert repr(await unchanged(form, Item, initial)) == repr(expected)
+
+
+async def unchanged(form: str, target: Any, initial: Any) -> Any:
+    if form == "sequential":
+        return (await sequential(target, "\n" * 100, initial=initial))[0]
+    pytest.importorskip("textual")
+    from promptantic.textual import FormApp
+
+    app = FormApp(target_for(target), initial=initial)
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    return app.return_value
+
+
+@pytest.mark.parametrize("form", ["sequential", "textual"])
+async def test_members_in_other_starting_values(form: str) -> None:
+    class Holder(BaseModel):
+        root: RootModel[Km | Miles]
+        legs: dict[str, list[Trip]]
+
+    trip = Trip(distance=Miles(value=1), start="2026-01-01", legs=[Miles(value=2)])
+    holder = Holder(root=RootModel[Km | Miles](Miles(value=3)), legs={"a": [trip]})
+    assert repr(await unchanged(form, Holder, holder)) == repr(holder)
+    assert repr(await unchanged(form, list[Trip], [trip])) == repr([trip])
+    # a mapping: the objects in it can tell, not the data
+    mixed = {"distance": Miles(value=5), "start": None, "legs": [{"value": 1}]}
+    expected = Trip(distance=Miles(value=5), start=None, legs=[Km(value=1)])
+    assert repr(await unchanged(form, Trip, mixed)) == repr(expected)
+
+
+async def test_members_in_a_long_list() -> None:
+    legs = [Miles(value=i % 7) for i in range(300)]  # edited as JSON
+    trip = Trip(distance=Km(value=1), start=None, legs=legs)
+    assert await unchanged("textual", Trip, trip) == trip
+
+
+async def test_the_member_of_a_starting_instance_can_be_changed() -> None:
+    initial = Two(y=Miles(value=5), other=1)
+    result, _ = await sequential(Two, "\n\n" + "1\n7\n" + "\n", initial=initial)
+    assert result == Two(y=Km(value=7), other=1)
+    pytest.importorskip("textual")
+    from textual.widgets import Input, Select
+
+    from promptantic.textual import FormApp
+
+    app = FormApp(target_for(Two), initial=initial)
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        kind = list(app.query(Select))[1]
+        assert kind.value == 1
+        kind.value = 0
+        await pilot.pause()
+        list(app.query(Input))[1].value = "7"
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == result
+
+
+def test_a_schema_cannot_say_which_members_a_default_has() -> None:
+    kinds = [{"type": "integer"}, {"type": "number"}]
+    for picks in ({"": [1]}, [1], 5):
+        schema = {"anyOf": kinds, "default": 5, "x-default-picks": picks, "x-default-object": 0}
+        assert default_picks(build_form(target_for(schema).form_schema())) == {}
