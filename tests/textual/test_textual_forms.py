@@ -693,3 +693,50 @@ async def test_all_lines_of_a_pasted_text_are_kept() -> None:
     assert note.text == "first\nsecond\n\nthird"
     assert note.key.get_secret_value() == "-----BEGIN KEY-----\nabc\n-----END KEY-----"
     assert (note.number, note.data) == (5, {"a": 1})
+
+
+async def test_optional_parts_start_without_a_value() -> None:
+    text = {"type": "string"}
+    schema = {
+        "type": "object",
+        "properties": {
+            "flag": {"type": "boolean"},
+            "kind": {"type": ["boolean", "string"]},
+            "list": {"type": "array", "minItems": 1, "items": text},
+        },
+    }
+    app = FormApp(target_for(schema))
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        flag, kind = app.query(Select)
+        assert [flag.value, kind.value] == [Select.NULL, Select.NULL]
+        form = app.query(ObjectEditor).first()
+        await pilot.click(app.query_one(ListEditor).query_children(".pa-add").first())
+        await pilot.pause()
+        app.query(Input).last().value = "a"
+        flag.value = False
+        kind.value = 0
+        await pilot.pause()
+        assert form.get_value() == {"flag": False, "kind": False, "list": ["a"]}
+        await pilot.click(app.query_one(ListEditor).query(".pa-remove").first())
+        flag.value = Select.NULL
+        kind.value = Select.NULL
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == {}
+
+
+async def test_emptied_list_does_not_get_its_default_back() -> None:
+    class Item(BaseModel):
+        tags: Annotated[list[str], Field(min_length=1)] = ["a"]
+
+    app = FormApp(target_for(Item))
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        await pilot.click(app.query_one(ListEditor).query(".pa-remove").first())
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        assert app.is_running
+        assert _shown_errors(app)

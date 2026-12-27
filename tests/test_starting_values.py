@@ -720,3 +720,58 @@ async def test_none_and_empty_text_are_kept_apart(form: Any) -> None:
     # "" is no date: null, rather than an error
     empty = {"note": "", "given": "", "text": "", "day": ""}
     assert await form(Notes, empty) == Notes(note="", given="", text="", day=None)
+
+
+STREET = {"type": "object", "properties": {"street": {"type": "string"}}, "required": ["street"]}
+OPTIONAL = {
+    "object": STREET,
+    "picks": {"type": "array", "minItems": 1, "items": {"enum": ["a", "b"]}},
+    "list": {"type": "array", "minItems": 1, "items": {"type": "string"}},
+    "tuple": {"type": "array", "prefixItems": [{"type": "integer"}, {"type": "string"}]},
+    "map": {"type": "object", "additionalProperties": {"type": "string"}, "minProperties": 1},
+    "boolean": {"type": "boolean"},
+    "union": {"anyOf": [{"type": "boolean"}, STREET]},
+}
+
+
+@FORMS
+@pytest.mark.parametrize("kind", OPTIONAL)
+async def test_optional_parts_can_be_left_out(form: Any, kind: str) -> None:
+    schema = {"type": "object", "properties": {"x": OPTIONAL[kind]}}
+    assert await form(schema) == {}
+
+
+@FORMS
+async def test_optional_parts_keep_what_is_given(form: Any) -> None:
+    schema = {
+        "type": "object",
+        "properties": {
+            **OPTIONAL,
+            "flag": {"type": "boolean", "default": False},
+            "pair": {"type": "array", "prefixItems": [{}], "default": [None]},
+            "tags": {"type": "array", "items": {"type": "string"}},
+        },
+    }
+    assert await form(schema) == {"flag": False, "pair": [None], "tags": []}
+    values = {
+        "object": {"street": "s"},
+        "picks": ["b"],
+        "list": ["l"],
+        "tuple": [1, "t"],
+        "map": {"k": "v"},
+        "boolean": False,
+        "union": {"street": "u"},
+        "flag": True,
+        "pair": [2],
+        "tags": ["g"],
+    }
+    assert await form(schema, values) == values
+
+
+@FORMS
+async def test_boolean_with_a_default_factory(form: Any) -> None:
+    class Flag(BaseModel):
+        on: bool = Field(default_factory=lambda: True)
+
+    assert await form(Flag) == Flag(on=True)
+    assert await form(Flag, {"on": False}) == Flag(on=False)

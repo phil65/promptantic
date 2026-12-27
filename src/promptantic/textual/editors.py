@@ -118,6 +118,8 @@ class Editor(Widget):
 
     can_leave_out = False
     """Can be left out, without getting a default back (set by the containing object)."""
+    optional = False
+    """Can be left out, and has no starting value (set by the containing editor)."""
 
     def __init__(
         self,
@@ -168,6 +170,10 @@ class Editor(Widget):
         """An empty list or map is still the ``null`` (or missing value) it started as."""
         return self.node.nullable and (self.initial is UNSET or self.initial is None)
 
+    def _left_out_when_empty(self, minimum: int | None) -> bool:
+        """Whether a list or map without entries is no value, as it needs ``minimum``."""
+        return bool(minimum) and (self.optional or self.can_leave_out)
+
     def show_errors(self, messages: list[str]) -> None:
         errors = self.query_children(".pa-errors").first(Static)
         errors.update(_content("\n".join(messages)))
@@ -209,8 +215,8 @@ class Editor(Widget):
             node: The part's node.
             path: Its path in the value.
             initial: Its starting value, or :data:`UNSET`.
-            required: Whether the value must have this part. An optional object without
-                a starting value starts switched off.
+            required: Whether the value must have this part. An optional one without a
+                starting value starts without a value (an object: switched off).
             opened: The user asked for this part: build it in any case.
         """
         given = initial is not UNSET
@@ -226,10 +232,11 @@ class Editor(Widget):
             case _:
                 section = False
         if section and not opened and not self._builds_section(node, given=given):
-            return ClosedEditor(node, path, initial, self._register)
+            closed = ClosedEditor(node, path, initial, self._register)
+            closed.optional = optional
+            return closed
         editor = make_editor(node, path, initial, self._register)
-        if isinstance(editor, ObjectEditor):
-            editor.optional = optional
+        editor.optional = optional
         return editor
 
     def _builds_section(self, node: FormNode, *, given: bool) -> bool:
@@ -388,13 +395,17 @@ class TextEditor(Editor):
 
 
 class BooleanEditor(Editor):
-    """A switch; a three-way select when ``null`` is allowed too."""
+    """A switch; a three-way select when it can be ``null`` or left out, too."""
 
     node: BooleanNode
     _OPTIONS: ClassVar = [("Yes", True), ("No", False)]
 
+    @property
+    def _can_be_empty(self) -> bool:
+        return self.node.nullable or self.optional
+
     def compose(self) -> ComposeResult:
-        if self.node.nullable:
+        if self._can_be_empty:
             value = self.initial if isinstance(self.initial, bool) else Select.NULL
             yield Select(self._OPTIONS, value=value, prompt="(none)", compact=True)
         else:
@@ -402,9 +413,11 @@ class BooleanEditor(Editor):
         yield self.errors_widget()
 
     def get_value(self) -> Any | Unset:
-        if self.node.nullable:
+        if self._can_be_empty:
             value = self.query_one(Select).value
-            return None if value is Select.NULL else value
+            if value is Select.NULL:
+                return None if self.node.nullable else UNSET
+            return value
         return self.query_one(Switch).value
 
 
@@ -464,6 +477,8 @@ class MultiChoiceEditor(Editor):
         selected = sorted(self.query_one(SelectionList).selected)
         if not selected and self._null_when_empty:
             return None
+        if not selected and self._left_out_when_empty(self.node.min_items):
+            return UNSET
         return [items.choices[i].value for i in selected]
 
 
@@ -573,7 +588,11 @@ class ListEditor(Editor):
         empty = not values or (
             isinstance(self.node, TupleNode) and values.count(None) == len(values)
         )
-        return None if empty and self._null_when_empty else values
+        if empty and self._null_when_empty:
+            return None
+        if values:  # the positions of a tuple
+            return UNSET if empty and self.optional else values
+        return UNSET if self._left_out_when_empty(self.node.min_items) else values
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
@@ -647,7 +666,11 @@ class MapEditor(Editor):
                 result[key] = None if value is UNSET else value
             elif not (value is UNSET or value is None or value is False or value in ([], {})):
                 raise FieldError("Enter a key for every entry")  # not for a row left empty
-        return None if not result and self._null_when_empty else result
+        if not result and self._null_when_empty:
+            return None
+        if not result and self._left_out_when_empty(self.node.min_properties):
+            return UNSET
+        return result
 
     async def on_button_pressed(self, event: Button.Pressed) -> None:
         event.stop()
@@ -676,8 +699,6 @@ class ObjectEditor(Editor):
     """Show as a folding section (off at the root and for a union's chosen variant)."""
     heading: str | None = None
     """Title of the folding section (the field's label, set by the containing object)."""
-    optional = False
-    """The value may be left out (set by the containing editor)."""
 
     DEFAULT_CSS = """
     ObjectEditor .pa-field { height: auto; margin: 0 0 1 0; }
@@ -796,7 +817,10 @@ class ObjectEditor(Editor):
 
 
 class UnionEditor(Editor):
-    """Pick the kind first, then fill that kind's editor."""
+    """Pick the kind first, then fill that kind's editor.
+
+    An optional one without a starting value starts with no kind.
+    """
 
     node: UnionNode
     DEFAULT_CSS = "UnionEditor > .pa-variant { height: auto; padding-left: 2; margin: 1 0 0 0; }"
@@ -808,7 +832,7 @@ class UnionEditor(Editor):
         yield Select(
             _options([variant.label for variant in variants]),
             value=index,
-            allow_blank=self.node.nullable,
+            allow_blank=self.node.nullable or self.optional,
             prompt="(none)",
             compact=True,
         )
@@ -819,7 +843,7 @@ class UnionEditor(Editor):
 
     def _initial_variant(self) -> int | Any:
         """The variant the initial value belongs to (:func:`variant_index`)."""
-        index = variant_index(self.node, self.initial)
+        index = None if self.optional else variant_index(self.node, self.initial)
         return Select.NULL if index is None else index
 
     def _active_editor(self) -> Editor | None:
@@ -915,7 +939,9 @@ class ClosedEditor(Editor):
         if event.collapsible.parent is not self or self._editor is not None:
             return
         event.stop()
-        editor = self.child_editor(self.node, self.path, self.initial, opened=True)
+        editor = self.child_editor(
+            self.node, self.path, self.initial, required=not self.optional, opened=True
+        )
         if isinstance(editor, ObjectEditor):
             editor.fold = False  # it's in this section
         self._editor = editor

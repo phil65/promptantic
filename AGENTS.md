@@ -34,7 +34,8 @@ API stable.
     becomes an `AnyNode`.
   - `values.py`: `parse_text()` (input text -> value), `field_errors()` (one field's
     own constraints, shown while typing), `variant_index()` (the union variant a starting
-    value belongs to, used by both renderers) and `format_checker()` (jsonschema's format
+    value belongs to, used by both renderers), `choice_index()` (use it to look up a choice:
+    `True == 1` in Python, but not in JSON) and `format_checker()` (jsonschema's format
     checks plus lenient `date-time` / `time` / `uri` checks, which jsonschema only has
     with its optional extras).
   - `check.py`: `check_schema()`: raises `SchemaError` for a JSON Schema with mistakes that

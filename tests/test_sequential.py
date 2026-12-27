@@ -451,9 +451,9 @@ async def test_prefix_items_with_extra_items() -> None:
     }
     result, _ = await run(open_schema, "\n", initial={"cmd": ["resize", 80, 24]})
     assert result == {"cmd": ["resize", 80, 24]}
-    # ... but asked for if minItems needs them
+    # ... but asked for if minItems needs them (fill in the optional tuple? y)
     open_schema["properties"]["cmd"]["minItems"] = 2
-    result, _ = await run(open_schema, 'move\n{"x": 1}\nn\n')
+    result, _ = await run(open_schema, 'y\nmove\n{"x": 1}\nn\n')
     assert result == {"cmd": ["move", {"x": 1}]}
 
 
@@ -547,3 +547,30 @@ async def test_keys_have_to_match_the_patterns() -> None:
     # "a" is rejected while typing, then corrected
     result, _ = await run(schema, "y\na\n\x7fS_a\nx\nn\n")
     assert result == {"S_a": "x"}
+
+
+async def test_optional_parts_are_filled_in_when_asked_for() -> None:
+    integer = {"type": "integer"}
+    schema = {
+        "type": "object",
+        "properties": {
+            "flag": {"type": "boolean"},
+            "list": {"type": "array", "minItems": 1, "items": integer},
+            "pair": {"type": "array", "prefixItems": [integer, integer]},
+        },
+    }
+    # flag n; fill in the list? y, 1, add an item? n; fill in the pair? y, 2, 3
+    result, _ = await run(schema, "n\ny\n1\nn\ny\n2\n3\n")
+    assert result == {"flag": False, "list": [1], "pair": [2, 3]}
+    required, _ = await run({**schema, "required": list(schema["properties"])}, "n\n1\nn\n2\n3\n")
+    assert required == result
+
+
+async def test_optional_values_are_not_replaced_by_a_default() -> None:
+    class Item(BaseModel):
+        tags: Annotated[set[Literal["a", "b"]], Field(min_length=1)] = {"a"}
+
+    # "," picks nothing: an error, not the default. Then "2"
+    result, lines = await run(Item, ",\n2\n")
+    assert result == Item(tags={"b"})
+    assert "Please fix:" in lines
