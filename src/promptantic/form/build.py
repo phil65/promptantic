@@ -356,8 +356,8 @@ def _object(s: dict[str, Any], meta: Meta, nullable: bool, resolver: Resolver[An
     every = ({} if value is True else value for value in (*patterns.values(), additional))
     kinds = list({repr(value): value for value in every if isinstance(value, Mapping)}.values())
     extra: JsonSchema | None
-    if additional is True:
-        extra = True
+    if additional is True or (additional is UNSET and patterns):
+        extra = True  # also for the keys that no pattern matches
     elif kinds:
         extra = cast("JsonSchema", kinds[0] if len(kinds) == 1 else {"anyOf": kinds})
     else:  # absent: free keys only when nothing else is declared

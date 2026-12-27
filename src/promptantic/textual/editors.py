@@ -9,6 +9,7 @@ they are, never parsed as Textual markup (:func:`_content`), and nested parts ar
 built when they're needed (:meth:`Editor.child_editor`): a schema can contain itself.
 """
 
+import contextlib
 from dataclasses import replace
 from enum import Enum
 from typing import TYPE_CHECKING, Any, ClassVar, Final, Literal, cast
@@ -44,6 +45,7 @@ from promptantic.form import (
     plain_text,
     text_value,
     variant_index,
+    variant_needs_value,
 )
 
 
@@ -116,6 +118,8 @@ class Editor(Widget):
     Editor > .pa-errors.-empty { display: none; }
     """
 
+    required = True
+    """The value must have this part (set by the containing editor)."""
     can_leave_out = False
     """Can be left out, without getting a default back (set by the containing object)."""
     optional = False
@@ -228,13 +232,13 @@ class Editor(Widget):
                 section = False
         if section and not opened and not self._builds_section(node, given=given):
             closed = ClosedEditor(node, path, initial, self._register)
-            closed.optional = optional
+            closed.required, closed.optional = required, optional
             return closed
         if isinstance(node, TupleNode) and optional:
             editor: Editor = SwitchedEditor(node, path, initial, self._register)
         else:
             editor = make_editor(node, path, initial, self._register)
-        editor.optional = optional
+        editor.required, editor.optional = required, optional
         return editor
 
     def _builds_section(self, node: FormNode, *, given: bool) -> bool:
@@ -588,6 +592,11 @@ class ListEditor(Editor):
         self.check()
 
 
+def _is_empty(value: Any) -> bool:
+    """Whether a value is that of an editor in which nothing was entered."""
+    return value is UNSET or value is None or value is False or value in ("", [], {})
+
+
 class MapEditor(Editor):
     """Free keys with values of one kind (``dict[str, X]``)."""
 
@@ -649,7 +658,7 @@ class MapEditor(Editor):
                 if error := key_error(self.node, key):
                     raise FieldError(error)
                 result[key] = None if value is UNSET else value
-            elif not (value is UNSET or value is None or value is False or value in ([], {})):
+            elif not _is_empty(value):
                 raise FieldError("Enter a key for every entry")  # not for a row left empty
         return result or empty_collection(
             self.node, self.initial, optional=self.optional, can_leave_out=self.can_leave_out
@@ -666,6 +675,22 @@ class MapEditor(Editor):
             )
         elif event.button.has_class("pa-remove") and isinstance(event.button.parent, _Row):
             await event.button.parent.remove()
+
+    async def on_input_changed(self, event: Input.Changed) -> None:
+        """The key can say what its value is: another editor, unless there's a value."""
+        row = event.input.parent
+        if not isinstance(row, _Row) or row not in self._rows():
+            return
+        event.stop()
+        editor = row.query_children(Editor).first()
+        node = self.node.value_node(event.value) if event.value else None
+        with contextlib.suppress(FieldError):  # an entry that isn't finished: kept
+            if node is None or node is editor.node or not _is_empty(editor.get_value()):
+                return
+            new = self.child_editor(node, (*self.path, event.value), UNSET, opened=True)
+            new.add_class("pa-entry")
+            await row.mount(new, after=event.input)  # before the old one, which counts no more
+            await editor.remove()
 
 
 class ObjectEditor(Editor):
@@ -888,12 +913,15 @@ class UnionEditor(Editor):
 
     def _variant_editor(self, index: int, initial: Any, *, opened: bool) -> Editor:
         variant = self.node.variants[index]
-        editor = self.child_editor(variant.node, self.path, initial, opened=opened)
+        needed = variant_needs_value(variant.node, can_leave_out=self.can_leave_out)
+        editor = self.child_editor(
+            variant.node, self.path, initial, required=self.required or needed, opened=opened
+        )
         if isinstance(editor, ObjectEditor):
             editor.fold = False  # the select above already names it
         elif isinstance(editor, ClosedEditor):
             editor.heading = variant.label
-        editor.can_leave_out = self.can_leave_out
+        editor.can_leave_out = self.can_leave_out and not needed
         return editor
 
 

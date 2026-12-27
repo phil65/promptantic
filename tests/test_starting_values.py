@@ -38,7 +38,13 @@ from pydantic.errors import PydanticInvalidForJsonSchema
 import pytest
 
 from promptantic import SKIP_PROMPT_KEY
-from promptantic.form import FormValidationError, build_form, starting_value, target_for
+from promptantic.form import (
+    FormCancelledError,
+    FormValidationError,
+    build_form,
+    starting_value,
+    target_for,
+)
 from promptantic.generator import initial_values
 from promptantic.sequential import fill_sequential
 
@@ -836,6 +842,54 @@ async def test_an_unchanged_form_changes_nothing(form: Any, kind: str) -> None:
     target = {"type": "object", "properties": properties, "required": required}
     assert target_for(target).validate(expected) == expected
     assert await form(target, initial) == expected
+
+
+REFUSED = object()
+
+
+async def picked_and_left_empty(target: Any) -> tuple[Any, Any]:
+    """The results of both forms if the first kind is picked, and nothing entered in it."""
+    pytest.importorskip("textual")
+    from textual.widgets import Select
+
+    from promptantic.textual import FormApp
+
+    with create_pipe_input() as pipe:
+        pipe.send_text("1\n" + "\n" * 30 + "\x04")  # Ctrl-D: an empty answer isn't accepted
+        session: PromptSession[str] = PromptSession(input=pipe, output=DummyOutput())
+        form = fill_sequential(target, session=session, echo=lambda _: None)
+        try:
+            asked = await asyncio.wait_for(form, timeout=10)
+        except FormCancelledError:
+            asked = REFUSED
+    app = FormApp(target_for(target))
+    async with app.run_test() as pilot:
+        await pilot.pause()
+        app.query(Select).first().value = 0
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+        shown = REFUSED if app.is_running else app.return_value
+    return asked, shown
+
+
+@pytest.mark.parametrize("required", [False, True])
+@pytest.mark.parametrize("kind", [kind for kind in KINDS if kind != "boolean"])  # off: no
+async def test_a_variant_that_was_picked_and_left_empty(kind: str, required: bool) -> None:
+    """Only inputs without a value can be left out; the others are empty, or an error."""
+    other = {"type": "object", "properties": {"z": {"type": "string"}}, "required": ["z"]}
+    schema = {"type": "object", "properties": {"x": {"anyOf": [KINDS[kind][0], other]}}}
+    if required:
+        schema["required"] = ["x"]
+    empty: dict[str, Any] = {"any length": "", "picks": [], "list": [], "map": {}, "patterns": {}}
+    inputs = {"text", "date", "integer", "choice", "any", "union"}
+    expected = {"x": empty[kind]} if kind in empty else REFUSED
+    if kind in inputs and not required:
+        expected = {}
+    asked, shown = await picked_and_left_empty(schema)
+    assert asked == expected
+    # its first kind is a boolean, which is a switch there
+    assert shown == ({"x": False} if kind == "union" and required else expected)
 
 
 @FORMS
