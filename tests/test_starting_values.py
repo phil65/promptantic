@@ -691,3 +691,15 @@ async def test_choices_tell_numbers_from_booleans(form: Any) -> None:
     }
     values = {"picks": [False, 1], "either": True}
     assert repr(await form(schema, values)) == repr(values)
+
+
+@FORMS
+async def test_keys_that_match_a_pattern_are_kept(form: Any) -> None:
+    patterns = {"^S_": {"type": "string"}, "^I_": {"type": "integer"}, "^x": False}
+    schema = {"type": "object", "patternProperties": patterns, "additionalProperties": False}
+    values = {"S_a": "x", "I_a": 5}
+    assert await form({**schema, "minProperties": 1}, values) == values
+    # next to declared properties there's no question for them, others are dropped as before
+    schema["properties"] = {"name": {"type": "string"}}
+    values["name"] = "n"
+    assert await form(schema, {**values, "other": 1, "x": 1}) == values

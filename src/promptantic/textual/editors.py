@@ -34,6 +34,7 @@ from promptantic.form import (
     StringNode,
     TupleNode,
     UnionNode,
+    allows_key,
     can_be_left_out,
     choice_index,
     empty_value,
@@ -767,10 +768,11 @@ class ObjectEditor(Editor):
         if not self._enabled():
             return None if self.node.nullable else UNSET
         result: dict[str, Any] = {}
-        if self.node.additional is not None and isinstance(self.initial, dict):
-            # free keys allowed: keep the extra starting values (no editor for them)
+        if isinstance(self.initial, dict):
+            # keep the extra starting values (no editor for them), if free keys are allowed
             declared = {prop.name for prop in self.node.properties}
-            result.update({k: v for k, v in self.initial.items() if k not in declared})
+            extra = [k for k in self.initial if k not in declared and allows_key(self.node, k)]
+            result.update({key: self.initial[key] for key in extra})
         for name, editor in self._editors.items():
             value = editor.get_value()
             if value is not UNSET:

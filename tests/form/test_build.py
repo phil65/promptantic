@@ -18,6 +18,7 @@ from promptantic.form import (
     StringNode,
     TupleNode,
     UnionNode,
+    allows_key,
     build_form,
     target_for,
 )
@@ -349,3 +350,26 @@ def test_prefix_items_with_items_builds_tuple_with_rest() -> None:
     assert isinstance(open_tuple, TupleNode)
     assert open_tuple.rest is None
     assert open_tuple.allow_extra
+
+
+def test_pattern_properties() -> None:
+    text, number = {"type": "string"}, {"type": "integer"}
+
+    def build(**keywords: object) -> ObjectNode:
+        node = build_form({"type": "object", **keywords})
+        assert isinstance(node, ObjectNode)
+        return node
+
+    closed = build(patternProperties={"^S_": text}, additionalProperties=False)
+    assert closed.is_map
+    assert isinstance(closed.additional, StringNode)
+    assert [allows_key(closed, key) for key in ("S_a", "a")] == [True, False]
+    assert allows_key(build(patternProperties={"^S_": text}), "a")
+    several = build(patternProperties={"^S_": text, "^T_": text, "^I_": number})
+    assert isinstance(several.additional, UnionNode)
+    assert [variant.label for variant in several.additional.variants] == ["string", "integer"]
+    anything = build(patternProperties={"^S_": {}}, additionalProperties=False)
+    assert isinstance(anything.additional, AnyNode)
+    nothing = build(patternProperties={"^S_": False}, additionalProperties=False)
+    assert nothing.additional is None
+    assert not allows_key(nothing, "S_a")

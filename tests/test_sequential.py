@@ -535,3 +535,15 @@ async def test_a_key_entered_twice_is_edited() -> None:
     assert result == {"a": 1, "b": 2}  # Enter keeps the first value
     assert "  a is already there, this changes it" in lines
     assert (await run(schema, "y\na\n1\ny\na\n3\nn\n"))[0] == {"a": 3}
+
+
+async def test_keys_have_to_match_the_patterns() -> None:
+    schema = {
+        "type": "object",
+        "patternProperties": {"^S_": {"type": "string"}},
+        "additionalProperties": False,
+        "minProperties": 1,
+    }
+    # "a" is rejected while typing, then corrected
+    result, _ = await run(schema, "y\na\n\x7fS_a\nx\nn\n")
+    assert result == {"S_a": "x"}

@@ -33,6 +33,7 @@ from promptantic.form import (
     StringNode,
     TupleNode,
     UnionNode,
+    allows_key,
     build_form,
     can_be_left_out,
     choice_index,
@@ -352,6 +353,13 @@ class _Asker:
     ) -> dict[str, Any] | None:
         value_node = node.additional
         assert value_node is not None  # is_map
+
+        def check_key(text: str) -> None:
+            if not text.strip():
+                raise FieldError("Enter a key")
+            if not allows_key(node, text):
+                raise FieldError(f"Must match {' or '.join(node.key_patterns)}")
+
         result: dict[str, Any] = {}
         start = initial if isinstance(initial, dict) else {}
         for key, value in (await self._kept(value_node, label, ".{}", start)).items():
@@ -359,7 +367,7 @@ class _Asker:
                 value_node, f"{label}.{key}", value, required=True, depth=depth + 1
             )
         while await self._confirm(f"Add an entry to {label}"):
-            key = await self._prompt("Key", validator=_non_empty)
+            key = await self._prompt("Key", validator=check_key)
             if key in result:
                 self.echo(f"  {key} is already there, this changes it")
             result[key] = await self.ask(
@@ -399,10 +407,10 @@ class _Asker:
             )
             if value is not UNSET:
                 result[prop.name] = value
-        if node.additional is not None:  # free keys allowed: keep the extra starting values
-            declared = {prop.name for prop in node.properties}
-            result.update({k: v for k, v in values.items() if k not in declared})
-        return result
+        # keep the extra starting values, if free keys are allowed
+        declared = {prop.name for prop in node.properties}
+        extra = {k: v for k, v in values.items() if k not in declared and allows_key(node, k)}
+        return result | extra
 
     async def _union(
         self, node: UnionNode, label: str, initial: Any, *, required: bool, depth: int
@@ -463,11 +471,6 @@ def _validator(check: Callable[[str], object]) -> Validator:
                 ) from None
 
     return _Check()
-
-
-def _non_empty(text: str) -> None:
-    if not text.strip():
-        raise FieldError("Enter a key")
 
 
 def _null_when_empty(node: FormNode, initial: Any) -> bool:

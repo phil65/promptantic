@@ -247,11 +247,10 @@ def _mismatches(node: FormNode, value: Any, *, levels: int = 4, left: list[int])
         case ObjectNode():
             declared = {prop.name: prop.node for prop in node.properties}
             extra = [key for key in value if key not in declared]
-            if node.additional is None:
-                found.append((0, len(extra), 0, 0))
-            else:
-                found.append((0, 0, 0, len(extra)))
-                parts = [(node.additional, value[key]) for key in extra]
+            allowed = [key for key in extra if allows_key(node, key)]
+            found.append((0, len(extra) - len(allowed), 0, len(allowed)))
+            if node.additional is not None:
+                parts = [(node.additional, value[key]) for key in allowed]
             parts += [(declared[key], value[key]) for key in value if key in declared]
         case UnionNode():
             found.append(
@@ -327,6 +326,15 @@ def can_be_left_out(node: FormNode, *, required: bool) -> bool:
     """Whether a property can be left out, without getting a value back as its default."""
     filled_in = node.meta.extensions.get("filled-in") and node.meta.default not in ("", None)
     return not required and not filled_in
+
+
+def allows_key(node: ObjectNode, key: str) -> bool:
+    """Whether ``key`` can be one of the object's free keys (besides the declared ones)."""
+    if node.additional is None:
+        return False
+    # None: a pattern that can't be checked here
+    matches = [matches_pattern(pattern, key) is not False for pattern in node.key_patterns]
+    return not matches or any(matches)
 
 
 def _is_json(text: str) -> bool:

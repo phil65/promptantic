@@ -216,6 +216,8 @@ class ObjectNode(NodeBase):
     """Schema of keys beyond the named ones; ``None``: no extra keys can be entered."""
     min_properties: int | None = None
     max_properties: int | None = None
+    key_patterns: tuple[str, ...] = ()
+    """Free keys have to match one of these (:func:`~promptantic.form.allows_key`), if any."""
 
     @cached_property
     def properties(self) -> tuple[Property, ...]:

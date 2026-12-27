@@ -325,16 +325,23 @@ def _object(s: dict[str, Any], meta: Meta, nullable: bool, resolver: Resolver[An
     names = s.get("required", ())
     required = set() if isinstance(names, bool) else set(names)
     additional = s.get("additionalProperties", UNSET)
-    patterns: Mapping[str, JsonSchema] = s.get("patternProperties", {})
+    patterns: dict[str, JsonSchema] = {
+        pattern: value
+        for pattern, value in s.get("patternProperties", {}).items()
+        if value is not False  # these keys must not be there
+    }
+    kinds = list({repr(value): value for value in patterns.values()}.values())
     match additional:
         case Mapping():
             extra: JsonSchema | None = cast("JsonSchema", additional)
         case True:
             extra = True
+        case _ if kinds:  # false or absent: the kind of value depends on the key
+            extra = kinds[0] if len(kinds) == 1 else {"anyOf": kinds}
         case False:
             extra = None
         case _:  # absent: free keys only when nothing else is declared
-            extra = next(iter(patterns.values())) if patterns else (None if properties else True)
+            extra = None if properties else True
 
     def build_properties() -> tuple[Property, ...]:
         return tuple(
@@ -353,6 +360,7 @@ def _object(s: dict[str, Any], meta: Meta, nullable: bool, resolver: Resolver[An
         nullable=nullable,
         build_properties=build_properties if properties else None,
         build_additional=(lambda: _part(extra, resolver)) if extra is not None else None,
+        key_patterns=tuple(patterns) if additional is False else (),
         min_properties=s.get("minProperties"),
         max_properties=s.get("maxProperties"),
     )

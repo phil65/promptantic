@@ -34,6 +34,7 @@ from promptantic.form.target import (
 )
 from promptantic.form.values import (
     FieldError,
+    allows_key,
     can_be_left_out,
     choice_index,
     empty_value,
@@ -69,6 +70,7 @@ __all__ = [
     "TupleNode",
     "UnionNode",
     "Variant",
+    "allows_key",
     "build_form",
     "can_be_left_out",
     "choice_index",
