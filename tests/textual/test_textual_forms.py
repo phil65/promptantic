@@ -740,3 +740,24 @@ async def test_emptied_list_does_not_get_its_default_back() -> None:
         await pilot.pause()
         assert app.is_running
         assert _shown_errors(app)
+
+
+async def test_keys_have_to_match_the_patterns() -> None:
+    patterns = {"^S_": {"type": "string"}, "^I_": {"type": "integer"}}
+    schema = {"type": "object", "patternProperties": patterns, "additionalProperties": False}
+    app = FormApp(target_for(schema))
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        await pilot.click(app.query_one(MapEditor).query_children(".pa-add").first())
+        await pilot.pause()
+        app.query_one(Select).value = 1  # the kind of value: the key isn't known yet
+        await pilot.pause()
+        key, value = inputs(app)
+        key.value, value.value = "a", "5"
+        app.action_submit()
+        await pilot.pause()
+        assert _shown_errors(app) == ["The key must match ^S_ or ^I_"]
+        key.value = "I_a"
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == {"I_a": 5}

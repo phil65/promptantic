@@ -695,14 +695,19 @@ async def test_choices_tell_numbers_from_booleans(form: Any) -> None:
 
 @FORMS
 async def test_keys_that_match_a_pattern_are_kept(form: Any) -> None:
-    patterns = {"^S_": {"type": "string"}, "^I_": {"type": "integer"}, "^x": False}
-    schema = {"type": "object", "patternProperties": patterns, "additionalProperties": False}
+    patterns = {"^S_": {"type": "string"}, "^I_": {"type": "integer"}, "^S_x": False}
+    pattern_keys = {"type": "object", "patternProperties": patterns}
     values = {"S_a": "x", "I_a": 5}
+    # the other keys can have anything, or what additionalProperties says
+    assert await form(pattern_keys, {**values, "a": 5}) == {**values, "a": 5}
+    schema = {**pattern_keys, "additionalProperties": {"type": "string"}}
+    assert await form(schema, {**values, "a": "5"}) == {**values, "a": "5"}
+    schema["additionalProperties"] = False
     assert await form({**schema, "minProperties": 1}, values) == values
     # next to declared properties there's no question for them, others are dropped as before
     schema["properties"] = {"name": {"type": "string"}}
     values["name"] = "n"
-    assert await form(schema, {**values, "other": 1, "x": 1}) == values
+    assert await form(schema, {**values, "other": 1, "S_x": "y"}) == values
 
 
 class Notes(BaseModel):

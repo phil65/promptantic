@@ -34,12 +34,12 @@ from promptantic.form import (
     StringNode,
     TupleNode,
     UnionNode,
-    allows_key,
     can_be_left_out,
     choice_index,
     empty_value,
     field_errors,
     format_text,
+    key_error,
     parse_text,
     plain_text,
     starts_as_empty_text,
@@ -624,7 +624,7 @@ class MapEditor(Editor):
         yield self.errors_widget()
 
     def _row(self, key: str, value: Any, *, opened: bool) -> _Row:
-        value_node = self.node.additional
+        value_node = (self.node.value_node(key) if key else None) or self.node.additional
         assert value_node is not None  # is_map
         editor = self.child_editor(value_node, (*self.path, key), value, opened=opened)
         editor.add_class("pa-entry")
@@ -663,6 +663,8 @@ class MapEditor(Editor):
             if key in result:
                 raise FieldError("Every entry needs a different key")
             if key:
+                if error := key_error(self.node, key):
+                    raise FieldError(error)
                 result[key] = None if value is UNSET else value
             elif not (value is UNSET or value is None or value is False or value in ([], {})):
                 raise FieldError("Enter a key for every entry")  # not for a row left empty
@@ -793,7 +795,7 @@ class ObjectEditor(Editor):
         if isinstance(self.initial, dict):
             # keep the extra starting values (no editor for them), if free keys are allowed
             declared = {prop.name for prop in self.node.properties}
-            extra = [k for k in self.initial if k not in declared and allows_key(self.node, k)]
+            extra = [k for k in self.initial if k not in declared and self.node.value_node(k)]
             result.update({key: self.initial[key] for key in extra})
         for name, editor in self._editors.items():
             value = editor.get_value()

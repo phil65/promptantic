@@ -232,8 +232,8 @@ def _is_secret(node: FormNode, path: Path) -> bool:
                 parts = [node.rest]
         case ObjectNode(), name:
             parts = [prop.node for prop in node.properties if prop.name == name]
-            if not parts and node.additional is not None:
-                parts = [node.additional]
+            if not parts and (part := node.value_node(str(name))) is not None:
+                parts = [part]
     return any(_is_secret(part, path[1:]) for part in parts)
 
 
@@ -491,6 +491,7 @@ class _UnmaskedDefaults(GenerateJsonSchema):
       so lists of choices keep order and duplicates instead of becoming a multi-select set.
     * Numbers the values that pydantic doesn't read from JSON (``x-members``): enum members
       with a ``Decimal`` or a date, ``Literal[Kind.X]``. They are collected in ``members``.
+    * Says that the keys of a ``dict`` have to match their pattern.
     * Accepts fields without a JSON Schema (a callback) if they aren't asked for.
     """
 
@@ -552,6 +553,12 @@ class _UnmaskedDefaults(GenerateJsonSchema):
     def generator_schema(self, schema: core_schema.GeneratorSchema) -> JsonSchemaValue:
         return {"uniqueItems": False, **super().generator_schema(schema)}
 
+    def dict_schema(self, schema: core_schema.DictSchema) -> JsonSchemaValue:
+        json_schema = super().dict_schema(schema)
+        if "patternProperties" in json_schema:  # pydantic refuses all other keys
+            json_schema.setdefault("additionalProperties", False)
+        return json_schema
+
     def tuple_schema(self, schema: core_schema.TupleSchema) -> JsonSchemaValue:
         json_schema = super().tuple_schema(schema)
         if "variadic_item_index" in schema and "prefixItems" not in json_schema:
@@ -593,7 +600,7 @@ def _with_members(node: FormNode, value: Any, members: list[Any]) -> Any:
             return {
                 key: item if part is None else _with_members(part, item, members)
                 for key, item in value.items()
-                for part in [declared.get(key, node.additional)]
+                for part in [declared.get(key) or node.value_node(key)]
             }
         case UnionNode(), _:
             index = variant_index(node, value)

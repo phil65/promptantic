@@ -33,13 +33,13 @@ from promptantic.form import (
     StringNode,
     TupleNode,
     UnionNode,
-    allows_key,
     build_form,
     can_be_left_out,
     choice_index,
     empty_value,
     field_errors,
     format_text,
+    key_error,
     parse_text,
     plain_text,
     starting_value,
@@ -362,18 +362,19 @@ class _Asker:
     async def _map(
         self, node: ObjectNode, label: str, initial: Any, *, required: bool, depth: int
     ) -> dict[str, Any] | Unset | None:
-        value_node = node.additional
-        assert value_node is not None  # is_map
+        any_key = node.additional
+        assert any_key is not None  # is_map
 
         def check_key(text: str) -> None:
             if not text.strip():
                 raise FieldError("Enter a key")
-            if not allows_key(node, text):
-                raise FieldError(f"Must match {' or '.join(node.key_patterns)}")
+            if error := key_error(node, text):
+                raise FieldError(error)
 
         result: dict[str, Any] = {}
         start = initial if isinstance(initial, dict) else {}
-        for key, value in (await self._kept(value_node, label, ".{}", start)).items():
+        for key, value in (await self._kept(any_key, label, ".{}", start)).items():
+            value_node = node.value_node(key) or any_key
             result[key] = await self.ask(
                 value_node, f"{label}.{key}", value, required=True, depth=depth + 1
             )
@@ -382,7 +383,7 @@ class _Asker:
             if key in result:
                 self.echo(f"  {key} is already there, this changes it")
             result[key] = await self.ask(
-                value_node,
+                node.value_node(key) or any_key,
                 f"{label}.{key}",
                 result.get(key, UNSET),
                 required=True,
@@ -422,7 +423,7 @@ class _Asker:
                 result[prop.name] = value
         # keep the extra starting values, if free keys are allowed
         declared = {prop.name for prop in node.properties}
-        extra = {k: v for k, v in values.items() if k not in declared and allows_key(node, k)}
+        extra = {k: v for k, v in values.items() if k not in declared and node.value_node(k)}
         return result | extra
 
     async def _union(

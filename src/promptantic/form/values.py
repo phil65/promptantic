@@ -246,11 +246,9 @@ def _mismatches(node: FormNode, value: Any, *, levels: int = 4, left: list[int])
                 found.append((0, 0, len(node.positions) - len(value), 0))
         case ObjectNode():
             declared = {prop.name: prop.node for prop in node.properties}
-            extra = [key for key in value if key not in declared]
-            allowed = [key for key in extra if allows_key(node, key)]
-            found.append((0, len(extra) - len(allowed), 0, len(allowed)))
-            if node.additional is not None:
-                parts = [(node.additional, value[key]) for key in allowed]
+            extra = [(node.value_node(key), value[key]) for key in value if key not in declared]
+            parts = [(part, item) for part, item in extra if part is not None]
+            found.append((0, len(extra) - len(parts), 0, len(parts)))
             parts += [(declared[key], value[key]) for key in value if key in declared]
         case UnionNode():
             found.append(
@@ -341,13 +339,13 @@ def can_be_left_out(node: FormNode, *, required: bool) -> bool:
     return not required and not filled_in
 
 
-def allows_key(node: ObjectNode, key: str) -> bool:
-    """Whether ``key`` can be one of the object's free keys (besides the declared ones)."""
-    if node.additional is None:
-        return False
-    # None: a pattern that can't be checked here
-    matches = [matches_pattern(pattern, key) is not False for pattern in node.key_patterns]
-    return not matches or any(matches)
+def key_error(node: ObjectNode, key: str) -> str | None:
+    """Why ``key`` can't be one of the object's free keys (``None``: it can)."""
+    if node.value_node(key) is not None:
+        return None
+    if node.key_patterns and not any(matches_pattern(p, key) for p in node.key_patterns):
+        return f"The key must match {' or '.join(node.key_patterns)}"
+    return "This key isn't allowed"
 
 
 def _is_json(text: str) -> bool:

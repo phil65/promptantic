@@ -11,6 +11,7 @@ from promptantic.form import (
     ArrayNode,
     BooleanNode,
     ChoiceNode,
+    Meta,
     NullNode,
     NumberNode,
     ObjectNode,
@@ -18,8 +19,8 @@ from promptantic.form import (
     StringNode,
     TupleNode,
     UnionNode,
-    allows_key,
     build_form,
+    key_error,
     target_for,
 )
 
@@ -363,8 +364,11 @@ def test_pattern_properties() -> None:
     closed = build(patternProperties={"^S_": text}, additionalProperties=False)
     assert closed.is_map
     assert isinstance(closed.additional, StringNode)
-    assert [allows_key(closed, key) for key in ("S_a", "a")] == [True, False]
-    assert allows_key(build(patternProperties={"^S_": text}), "a")
+    assert key_error(closed, "S_a") is None
+    assert key_error(closed, "a") == "The key must match ^S_"
+    assert closed.value_node("a") is None
+    # without additionalProperties, other keys can have anything
+    assert isinstance(build(patternProperties={"^S_": text}).value_node("a"), AnyNode)
     several = build(patternProperties={"^S_": text, "^T_": text, "^I_": number})
     assert isinstance(several.additional, UnionNode)
     assert [variant.label for variant in several.additional.variants] == ["string", "integer"]
@@ -372,7 +376,33 @@ def test_pattern_properties() -> None:
     assert isinstance(anything.additional, AnyNode)
     nothing = build(patternProperties={"^S_": False}, additionalProperties=False)
     assert nothing.additional is None
-    assert not allows_key(nothing, "S_a")
+    assert key_error(nothing, "S_a") == "This key isn't allowed"
+
+
+def test_the_key_says_what_its_value_can_be() -> None:
+    patterns = {
+        "^S_": {"type": "string"},
+        "long$": {"minLength": 5},
+        "^S_no": False,
+        r"^(?!a)b": {"type": "boolean"},  # not checked: look-around
+    }
+    node = build_form({"patternProperties": patterns, "additionalProperties": {"type": "integer"}})
+    assert isinstance(node, ObjectNode)
+    kinds = {key: node.value_node(key) for key in ("S_a", "S_long", "S_no", "b")}
+    assert kinds["S_a"] == StringNode(meta=Meta())
+    assert kinds["S_long"] == StringNode(meta=Meta(), min_length=5)  # both patterns
+    assert kinds["S_no"] is None
+    assert isinstance(kinds["b"], BooleanNode)
+    assert isinstance(node.additional, UnionNode)  # the key isn't known yet
+    assert len(node.additional.variants) == 4  # noqa: PLR2004
+
+    class Limits(BaseModel):
+        limits: dict[Annotated[str, Field(pattern="^a")], int]
+
+    [prop] = form_of(Limits).properties
+    assert isinstance(prop.node, ObjectNode)
+    assert isinstance(prop.node.additional, NumberNode)
+    assert key_error(prop.node, "b") == "The key must match ^a"
 
 
 def test_nullable_fields_keep_their_extensions() -> None:

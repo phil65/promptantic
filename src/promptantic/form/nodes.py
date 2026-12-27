@@ -214,10 +214,11 @@ class ObjectNode(NodeBase):
     build_properties: Callable[[], tuple[Property, ...]] | None = field(default=None, repr=False)
     build_additional: Callable[[], FormNode] | None = field(default=None, repr=False)
     """Schema of keys beyond the named ones; ``None``: no extra keys can be entered."""
+    build_value: Callable[[str], FormNode | None] | None = field(default=None, repr=False)
     min_properties: int | None = None
     max_properties: int | None = None
     key_patterns: tuple[str, ...] = ()
-    """Free keys have to match one of these (:func:`~promptantic.form.allows_key`), if any."""
+    """Free keys have to match one of these, if any."""
 
     @cached_property
     def properties(self) -> tuple[Property, ...]:
@@ -225,8 +226,15 @@ class ObjectNode(NodeBase):
 
     @cached_property
     def additional(self) -> FormNode | None:
-        """Node for the values of free keys, or ``None`` when there are none."""
+        """Node for the values of free keys, or ``None`` when there are none.
+
+        If the kind depends on the key, it's a union of all of them (see :meth:`value_node`).
+        """
         return None if self.build_additional is None else self.build_additional()
+
+    def value_node(self, key: str) -> FormNode | None:
+        """Node for the value of the free key ``key``, or ``None`` when it isn't allowed."""
+        return self.additional if self.build_value is None else self.build_value(key)
 
     @property
     def is_map(self) -> bool:
