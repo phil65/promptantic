@@ -492,6 +492,8 @@ class _Row(Horizontal):
     _Row > .pa-entry { width: 1fr; height: auto; }
     _Row > Button { min-width: 5; width: 5; }
     """
+    untouched: Any = UNSET
+    """What a new entry's editor gave before anything was entered (e.g. a default)."""
 
 
 class ListEditor(Editor):
@@ -671,8 +673,9 @@ class MapEditor(Editor):
                 self
                 .query_children(".pa-rows")
                 .first(Vertical)
-                .mount(self._row("", UNSET, opened=True))
+                .mount(row := self._row("", UNSET, opened=True))
             )
+            row.untouched = _entered(row)
         elif event.button.has_class("pa-remove") and isinstance(event.button.parent, _Row):
             await event.button.parent.remove()
 
@@ -685,12 +688,24 @@ class MapEditor(Editor):
         editor = row.query_children(Editor).first()
         node = self.node.value_node(event.value) if event.value else None
         with contextlib.suppress(FieldError):  # an entry that isn't finished: kept
-            if node is None or node is editor.node or not _is_empty(editor.get_value()):
+            if node is None or node is editor.node:
+                return
+            value = editor.get_value()
+            if not _is_empty(value) and (row.untouched is UNSET or value != row.untouched):
                 return
             new = self.child_editor(node, (*self.path, event.value), UNSET, opened=True)
             new.add_class("pa-entry")
             await row.mount(new, after=event.input)  # before the old one, which counts no more
             await editor.remove()
+            row.untouched = _entered(row)
+
+
+def _entered(row: _Row) -> Any | Unset:
+    """The value in a map's row; ``UNSET`` if there's none that is valid."""
+    try:
+        return row.query_children(Editor).first().get_value()
+    except FieldError:
+        return UNSET
 
 
 class ObjectEditor(Editor):

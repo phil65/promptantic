@@ -783,6 +783,34 @@ async def test_values_of_a_default_factory_can_be_removed() -> None:
     assert app.return_value == Item(tags=[], note=None)
 
 
+async def test_a_default_does_not_keep_the_key_from_choosing_the_editor() -> None:
+    patterns = {
+        "^A_": {"const": "fixed"},
+        "^I_": {"type": "integer", "default": 1},
+        "^S_": {"type": "string"},
+    }
+    schema = {"type": "object", "patternProperties": patterns, "additionalProperties": False}
+    app = FormApp(target_for(schema))
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        await pilot.click(app.query_one(MapEditor).query_children(".pa-add").first())
+        await pilot.pause()
+        for name in ("A_1", "I_1", "A_1", "I_1"):  # nothing is entered: it follows the key
+            inputs(app)[0].value = name
+            await pilot.pause()
+            assert [box.value for box in inputs(app)[1:]] == ([] if name == "A_1" else ["1"])
+        inputs(app)[1].value = "5"
+        await pilot.pause()
+        inputs(app)[0].value = "S_1"  # what was entered isn't lost
+        await pilot.pause()
+        assert inputs(app)[1].value == "5"
+        inputs(app)[0].value = "I_2"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == {"I_2": 5}
+
+
 async def test_the_key_of_a_new_entry_says_what_its_value_is() -> None:
     schema = {"type": "object", "patternProperties": {"^I_": {"type": "integer"}, "^B_": False}}
     app = FormApp(target_for(schema))
