@@ -42,6 +42,7 @@ from promptantic.form import (
     format_text,
     parse_text,
     plain_text,
+    starts_as_empty_text,
     variant_index,
 )
 
@@ -374,7 +375,7 @@ class TextEditor(Editor):
         ):
             return self.initial
         if text == "":
-            if self.node.nullable:
+            if self.node.nullable and not starts_as_empty_text(self.node, self.initial):
                 return None
             value = empty_value(self.node, self.initial, optional=self.can_leave_out)
             if value is not UNSET:

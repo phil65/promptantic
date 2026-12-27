@@ -43,6 +43,7 @@ from promptantic.form import (
     parse_text,
     plain_text,
     starting_value,
+    starts_as_empty_text,
     target_for,
     variant_index,
 )
@@ -203,7 +204,7 @@ class _Asker:
         def parse(text: str) -> Any | Unset:
             if non_finite and text == default:
                 return initial
-            if text == "" and not node.nullable:
+            if text == "" and (not node.nullable or starts_as_empty_text(node, initial)):
                 optional = can_be_left_out(node, required=required)
                 value = empty_value(node, initial, optional=optional)
                 if value is not UNSET:

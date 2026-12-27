@@ -322,6 +322,19 @@ def empty_value(node: StringNode | NumberNode | AnyNode, initial: Any, *, option
     raise FieldError("A value is required")
 
 
+def starts_as_empty_text(node: StringNode | NumberNode | AnyNode, initial: Any) -> bool:
+    """Whether a nullable field started with ``""``, which looks the same as ``null``.
+
+    It's kept as long as the field is empty, if it's a value the field can have.
+    """
+    return (
+        isinstance(node, StringNode)
+        and initial == ""
+        and format_text(node, initial) == ""
+        and not field_errors(node, initial)
+    )
+
+
 def can_be_left_out(node: FormNode, *, required: bool) -> bool:
     """Whether a property can be left out, without getting a value back as its default."""
     filled_in = node.meta.extensions.get("filled-in") and node.meta.default not in ("", None)
@@ -352,7 +365,9 @@ def parse_text(node: StringNode | NumberNode | AnyNode, text: str) -> Any | Unse
         FieldError: ``text`` isn't a number (number fields) or JSON (free fields), or is
             a number (date fields).
     """
-    if text == "" and not (isinstance(node, StringNode) and node.min_length == 0):
+    if text == "" and (
+        node.nullable or not (isinstance(node, StringNode) and node.min_length == 0)
+    ):
         return UNSET
     match node:
         case StringNode():

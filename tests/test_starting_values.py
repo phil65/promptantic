@@ -703,3 +703,20 @@ async def test_keys_that_match_a_pattern_are_kept(form: Any) -> None:
     schema["properties"] = {"name": {"type": "string"}}
     values["name"] = "n"
     assert await form(schema, {**values, "other": 1, "x": 1}) == values
+
+
+class Notes(BaseModel):
+    note: Annotated[str, Field(min_length=0)] | None = None
+    given: Annotated[str, Field(min_length=0)] | None
+    text: str | None = ""
+    day: dt.date | None
+
+
+@FORMS
+async def test_none_and_empty_text_are_kept_apart(form: Any) -> None:
+    unset = Notes(given=None, day=None)
+    assert await form(Notes) == unset
+    assert await form(Notes, unset) == unset
+    # "" is no date: null, rather than an error
+    empty = {"note": "", "given": "", "text": "", "day": ""}
+    assert await form(Notes, empty) == Notes(note="", given="", text="", day=None)
