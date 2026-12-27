@@ -760,6 +760,7 @@ async def test_keys_have_to_match_the_patterns() -> None:
         await pilot.pause()
         assert _shown_errors(app) == ["The key must match ^S_ or ^I_"]
         key.value = "I_a"
+        await pilot.pause()
         app.action_submit()
         await pilot.pause()
     assert app.return_value == {"I_a": 5}
@@ -780,3 +781,29 @@ async def test_values_of_a_default_factory_can_be_removed() -> None:
         app.action_submit()
         await pilot.pause()
     assert app.return_value == Item(tags=[], note=None)
+
+
+async def test_the_key_of_a_new_entry_says_what_its_value_is() -> None:
+    schema = {"type": "object", "patternProperties": {"^I_": {"type": "integer"}, "^B_": False}}
+    app = FormApp(target_for(schema))
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        for name, text, kind in (("I_a", "5", "integer"), ("other", '"x"', "text")):
+            await pilot.click(app.query_one(MapEditor).query_children(".pa-add").first())
+            await pilot.pause()
+            inputs(app)[-2].focus()
+            await pilot.press(*name)
+            await pilot.pause()
+            assert app.focused is inputs(app)[-2]
+            value = inputs(app)[-1]
+            assert value.type == kind
+            value.value = text
+            await pilot.pause()
+        inputs(app)[-2].value = "I_b"  # the value that's there isn't lost
+        await pilot.pause()
+        assert inputs(app)[-1].value == '"x"'
+        inputs(app)[-2].value = "other"
+        await pilot.pause()
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == {"I_a": 5, "other": "x"}

@@ -407,6 +407,25 @@ def can_be_left_out(node: FormNode, *, required: bool) -> bool:
     return not required and not filled_in
 
 
+def variant_needs_value(variant: FormNode, *, can_leave_out: bool) -> bool:
+    """Whether a variant that was picked in an optional union has a value in any case.
+
+    There's no question whether to fill it in. Only an input can still stay empty, unless
+    empty text (or ``null``, if the union would get its default back) is a value, too.
+
+    Args:
+        variant: The variant's node.
+        can_leave_out: See :func:`can_be_left_out`, for the union.
+    """
+    match variant:
+        case StringNode(min_length=0) if not field_errors(variant, ""):
+            return True
+        case StringNode() | NumberNode() | AnyNode() | ChoiceNode() | UnionNode():
+            return variant.nullable and not can_leave_out
+        case _:
+            return True
+
+
 def key_error(node: ObjectNode, key: str) -> str | None:
     """Why ``key`` can't be one of the object's free keys (``None``: it can)."""
     if node.value_node(key) is not None:
