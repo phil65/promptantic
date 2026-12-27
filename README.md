@@ -124,7 +124,7 @@ class OrderApp(App[Order]):
 from promptantic.form import build_form, field_errors, target_for
 
 target = target_for(Order)  # schema + validation (also for plain JSON Schemas)
-root = build_form(target.schema)  # the form tree: ObjectNode, StringNode, UnionNode, ...
+root = build_form(target.form_schema())  # the form tree: ObjectNode, StringNode, UnionNode, ...
 result = target.validate(value)  # FormValidationError lists every issue with its path
 ```
 

@@ -8,7 +8,7 @@ import datetime as dt
 from decimal import Decimal
 from enum import Enum
 import itertools
-from typing import Annotated, Any, Literal, TypedDict
+from typing import Annotated, Any, ClassVar, Literal, TypedDict
 import warnings
 from zoneinfo import ZoneInfo, available_timezones
 
@@ -38,7 +38,13 @@ from pydantic.errors import PydanticInvalidForJsonSchema
 import pytest
 
 from promptantic import SKIP_PROMPT_KEY
-from promptantic.form import FormValidationError, build_form, starting_value, target_for
+from promptantic.form import (
+    FormValidationError,
+    ObjectNode,
+    build_form,
+    starting_value,
+    target_for,
+)
 from promptantic.generator import initial_values
 from promptantic.sequential import fill_sequential
 
@@ -867,3 +873,64 @@ async def test_an_unchanged_instance_stays_as_it_is(form: Any, kind: Any, value:
         Item(nullable=None, none=value, needed=value),
     ):
         assert await form(Item, item) == item
+
+
+class Made(BaseModel):
+    """Fields whose default is made by a function."""
+
+    calls: ClassVar[list[str]] = []
+
+    @staticmethod
+    def make(name: str, value: Any) -> Any:
+        def factory() -> Any:
+            Made.calls.append(name)
+            if value is OSError:
+                raise OSError
+            return value
+
+        return Field(default_factory=factory)
+
+    tags: list[str] = make("tags", ["a", "b"])
+    limits: dict[str, int] = make("limits", {"cpu": 1})
+    keys: list[SecretStr] = make("keys", [SecretStr("s")])
+    note: str | None = make("note", "n")
+    home: Creds | None = make("home", Creds(userName="u", password=SecretStr("p")))
+    nothing: int | None = make("nothing", None)
+    number: int = make("number", 7)
+    fails: list[int] = make("fails", OSError)
+    given: list[int] = Field(default_factory=lambda data: [data["number"]])
+
+
+def test_factory_defaults_are_made_for_each_form() -> None:
+    Made.calls.clear()
+    target = target_for(Made)
+    assert Made.calls == []
+    node = build_form(target.form_schema())
+    assert isinstance(node, ObjectNode)
+    defaults = {p.name: p.node.meta.default for p in node.properties if p.node.meta.has_default}
+    assert defaults == {
+        "tags": ["a", "b"],
+        "limits": {"cpu": 1},
+        "keys": ["s"],
+        "note": "n",
+        "home": {"userName": "u", "password": "p"},
+        "nothing": None,
+    }
+    called = ["tags", "limits", "keys", "note", "home", "nothing", "fails"]
+    assert Made.calls == called
+    target.form_schema()
+    assert Made.calls == called * 2
+    schema = {"properties": {"a": {"x-default-factory": 0}}}  # means nothing here
+    assert target_for(schema).form_schema() == schema
+
+
+@FORMS
+async def test_values_of_default_factories_are_kept(form: Any) -> None:
+    class Works(Made):
+        fails: list[int] = Field(default_factory=lambda: [1])
+
+    result = await form(Works)
+    assert result.model_dump() == Works().model_dump()
+    assert result.model_fields_set == set(Works.model_fields) - {"number", "given"}
+    with pytest.raises(OSError):  # pydantic's call isn't caught  # noqa: PT011
+        await form(Made)

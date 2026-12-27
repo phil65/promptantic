@@ -21,7 +21,8 @@ API stable.
   - `target.py`: `FormTarget[T]` (schema + `validate()`); `target_for()` for a JSON Schema
     (jsonschema Draft 2020-12, formats checked, gives a dict) or a Python type (pydantic
     `TypeAdapter`, gives an instance). Validation problems become `Issue`s (path +
-    message) in a `FormValidationError`. `FormTarget.python_patterns` is set for Python
+    message) in a `FormValidationError`. Renderers build the form from `form_schema()`: the
+    schema with what `default_factory` functions give (called once per opened form). `FormTarget.python_patterns` is set for Python
     types only (see Pitfalls).
   - `build.py`: `build_form(schema)`: JSON Schema -> node tree (`$ref`s via `referencing`,
     `allOf` merged, `anyOf`/`oneOf` as unions or choices, nullable forms, `prefixItems`,

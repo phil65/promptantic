@@ -85,7 +85,7 @@ async def fill_sequential(
         echo(plain_text(text))
 
     asker = _Asker(session or PromptSession(), say, python_patterns=form_target.python_patterns)
-    root = build_form(form_target.schema)
+    root = build_form(form_target.form_schema())
     if heading := title or form_target.title:
         say(heading)
     value: Any = starting_value(initial)

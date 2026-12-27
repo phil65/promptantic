@@ -91,7 +91,7 @@ class FormView(Widget):
     ) -> None:
         super().__init__(id=id)
         self.target = target
-        self.root = build_form(target.schema)
+        self.root = build_form(target.form_schema())
         self.initial = starting_value(initial)
 
     def compose(self) -> ComposeResult:

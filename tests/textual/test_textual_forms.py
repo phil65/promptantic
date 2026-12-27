@@ -763,3 +763,20 @@ async def test_keys_have_to_match_the_patterns() -> None:
         app.action_submit()
         await pilot.pause()
     assert app.return_value == {"I_a": 5}
+
+
+async def test_values_of_a_default_factory_can_be_removed() -> None:
+    class Item(BaseModel):
+        tags: list[str] = Field(default_factory=lambda: ["a"])
+        note: str | None = Field(default_factory=lambda: "n")
+
+    app = FormApp(target_for(Item))
+    async with app.run_test(size=(100, 60)) as pilot:
+        await pilot.pause()
+        assert [i.value for i in inputs(app)] == ["a", "n"]
+        await pilot.click(app.query_one(ListEditor).query(".pa-remove").first())
+        await pilot.pause()
+        inputs(app)[-1].value = ""
+        app.action_submit()
+        await pilot.pause()
+    assert app.return_value == Item(tags=[], note=None)
