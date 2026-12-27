@@ -24,6 +24,7 @@ from promptantic.form.nodes import (
     UnionNode,
     Variant,
 )
+from promptantic.form.picked import Path, Picked
 from promptantic.form.target import (
     FormCancelledError,
     FormTarget,
@@ -68,6 +69,8 @@ __all__ = [
     "NullNode",
     "NumberNode",
     "ObjectNode",
+    "Path",
+    "Picked",
     "Property",
     "SchemaError",
     "StringNode",

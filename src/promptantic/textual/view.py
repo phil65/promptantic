@@ -26,9 +26,9 @@ from promptantic.form import (
     FormValidationError,
     build_form,
     plain_text,
-    starting_value,
     target_for,
 )
+from promptantic.form.picked import default_picks
 from promptantic.textual.editors import OTHER_VARIANT, Editor, make_editor
 
 
@@ -92,12 +92,13 @@ class FormView(Widget):
         super().__init__(id=id)
         self.target = target
         self.root = build_form(target.form_schema())
-        self.initial = starting_value(initial)
+        self.initial, self.picks = target.start(initial)
 
     def compose(self) -> ComposeResult:
         with VerticalScroll(id="pa-fields"):
             editor = make_editor(self.root, (), self.initial)
             editor.python_patterns = self.target.python_patterns
+            editor.picks = default_picks(self.root) if self.initial is UNSET else self.picks
             yield editor
         yield Static("", id="pa-summary", classes="-empty")
 
@@ -135,7 +136,7 @@ class FormView(Widget):
             self._summary([str(exc)])
             return
         try:
-            result = self.target.validate(value)
+            result = self.target.validate(value, root.picked())
         except FormValidationError as exc:
             placed: dict[Editor, list[str]] = {}
             unplaced: list[str] = []

@@ -91,8 +91,9 @@ async def test_model_generator_wraps_fill(monkeypatch: pytest.MonkeyPatch) -> No
 
     monkeypatch.setattr("promptantic.generator.fill", fake_fill)
     assert await ModelGenerator(show_progress=False).apopulate(Settings) == Settings(name="n")
-    await ModelGenerator().apopulate(Settings(name="old"))
-    assert calls[1] == (Settings, {"name": "old", "secret_id": "generated"})
+    settings = Settings(name="old")
+    await ModelGenerator().apopulate(settings)
+    assert calls[1] == (Settings, settings)
 
 
 @pytest.mark.parametrize(
